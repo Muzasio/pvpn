@@ -1,0 +1,21 @@
+# VPN configs, logins and keys: never commit
+auth.txt
+*.ovpn
+*.conf
+*.key
+selected_config
+fallback_config
+apps.txt
+
+# logs and runtime files
+*.log
+*.pid
+tunnel_up
+
+# build junk
+__pycache__/
+*.pyc
+
+# docs stay local, only the README screenshot is uploaded
+/docs/*
+!/docs/images/

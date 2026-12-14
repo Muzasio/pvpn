@@ -1,0 +1,18 @@
+[Unit]
+Description=pvpn protected namespace VPN tunnel
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/pvpn-connect
+ExecStopPost=/usr/bin/rm -f /run/pvpn/tunnel_up /run/pvpn/config.ovpn /run/pvpn/auth.txt /run/pvpn/wg.conf
+# Removing the namespace also deletes the WireGuard interface inside it.
+ExecStopPost=-/usr/bin/ip netns del protected
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

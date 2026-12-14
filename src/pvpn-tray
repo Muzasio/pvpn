@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+"""
+pvpn tray daemon — KDE StatusNotifierItem via DBus.
+Left-click opens the pvpn TUI in a fixed-geometry terminal. Right-click shows menu.
+Falls back to pystray if DBus unavailable.
+"""
+import os, sys, subprocess, threading, signal, tempfile, datetime, fcntl, time, shutil
+
+# Per-user runtime dir (0700) instead of shared /tmp, so other users can't
+# pre-create or symlink these files.
+RUNTIME_DIR     = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+LOCK_FILE       = os.path.join(RUNTIME_DIR, "pvpn_tray.lock")
+TUI_ACTIVE_LOCK = os.path.join(RUNTIME_DIR, "pvpn_tui_active.lock")
+LOG_FILE        = os.path.join(RUNTIME_DIR, "pvpn_tray_debug.log")
+TUI_BIN         = "/usr/local/bin/pvpn-tui"
+READY_MARKER    = "/run/pvpn/tunnel_up"
+ICON_HINT       = "/usr/local/share/pvpn/pvpn"   # xterm appends .xpm
+
+# ─── Geometry ─────────────────────────────────────────────────────────────────
+# cols x rows, then pixel offset from screen edge. Negative = from right/bottom.
+# -4-36 keeps it clear of the taskbar.
+GEOMETRY = "30x18-4-36"
+
+# ─── Debug logging ────────────────────────────────────────────────────────────
+def dbg(msg):
+    ts = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3]
+    line = f"[{ts}] {msg}\n"
+    print(line, end="", flush=True)
+    try:
+        with open(LOG_FILE, "a") as f:
+            f.write(line)
+    except Exception:
+        pass
+
+# ─── Terminal ─────────────────────────────────────────────────────────────────
+TERMINALS = [
+    # -name/-class let KDE match pvpn-tui.desktop (taskbar icon); iconHint
+    # sets the window icon from pvpn.xpm
+    ("xterm",          ["-title", "pvpn", "-name", "pvpn-tui", "-class", "PvpnTUI",
+                        "-xrm", f"pvpn-tui*iconHint: {ICON_HINT}",
+                        "-bg", "#0d0d0d", "-fg", "#e0e0e0",
+                        "-fa", "Monospace", "-fs", "11", "+sb", "-bc",
+                        "-cr", "#00ff87", "-bw", "0",
+                        "-ti", "xterm-256color"], "-e", "xterm"),
+    ("konsole",        ["--title", "pvpn"],   "-e",  "konsole"),
+    ("kitty",          ["--title", "pvpn"],   "-e",  "none"),
+    ("alacritty",      ["--title", "pvpn"],   "-e",  "none"),
+    ("foot",           ["--title=pvpn"],       "-e",  "none"),
+    ("wezterm",        ["start", "--"],        None,  "none"),
+    ("gnome-terminal", ["--title=pvpn", "--"], None,  "none"),
+]
+
+def find_terminal():
+    for name, flags, exec_flag, geom in TERMINALS:
+        if shutil.which(name):
+            return name, flags, exec_flag, geom
+    return None, None, None, None
+
+def build_cmd():
+    dbg("build_cmd()")
+    name, flags, exec_flag, geom_type = find_terminal()
+    if not name:
+        dbg("No terminal found")
+        return None
+    cmd = [name]
+    if geom_type == "xterm":
+        cmd += ["-geometry", GEOMETRY]
+    elif geom_type == "konsole":
+        pass  # konsole ignores geometry
+    cmd += flags
+    if exec_flag:
+        cmd += [exec_flag, TUI_BIN]
+    else:
+        cmd += [TUI_BIN]
+    dbg(f"cmd: {cmd}")
+    return cmd
+
+# ─── TUI launcher ─────────────────────────────────────────────────────────────
+tui_lock = threading.Lock()
+
+def tui_is_running():
+    if not os.path.exists(TUI_ACTIVE_LOCK):
+        return False
+    try:
+        with open(TUI_ACTIVE_LOCK) as f:
+            pid = int(f.read().strip())
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        try: os.remove(TUI_ACTIVE_LOCK)
+        except Exception: pass
+        return False
+
+def close_tui():
+    """Close the currently-open TUI terminal, if any. Returns True if it closed one."""
+    if not os.path.exists(TUI_ACTIVE_LOCK):
+        return False
+    try:
+        with open(TUI_ACTIVE_LOCK) as f:
+            pid = int(f.read().strip())
+        os.kill(pid, signal.SIGTERM)
+        dbg(f"Closed TUI PID {pid}")
+    except Exception as e:
+        dbg(f"Failed to close TUI: {e}")
+        return False
+    try:
+        os.remove(TUI_ACTIVE_LOCK)
+    except Exception:
+        pass
+    return True
+
+
+def toggle_tui():
+    dbg("toggle_tui()")
+    with tui_lock:
+        if tui_is_running():
+            close_tui()
+            return
+        if not os.path.exists(TUI_BIN):
+            notify("pvpn", f"{TUI_BIN} not found — install it first.")
+            return
+        cmd = build_cmd()
+        if not cmd:
+            notify("pvpn", "No terminal found.")
+            return
+        try:
+            proc = subprocess.Popen(cmd, stderr=subprocess.DEVNULL)
+            dbg(f"spawned PID {proc.pid}")
+            with open(TUI_ACTIVE_LOCK, "w") as f:
+                f.write(str(proc.pid))
+            def _watch():
+                proc.wait()
+                dbg(f"TUI PID {proc.pid} exited")
+                try: os.remove(TUI_ACTIVE_LOCK)
+                except Exception: pass
+            threading.Thread(target=_watch, daemon=True).start()
+        except Exception as e:
+            dbg(f"Launch failed: {e}")
+            notify("pvpn", f"Launch failed: {e}")
+
+
+# kept for the menu's explicit "Open pvpn" item, which should always open —
+# not toggle-close — since picking it from a menu is a deliberate open action
+def launch_tui():
+    dbg("launch_tui()")
+    with tui_lock:
+        if tui_is_running():
+            dbg("TUI already running")
+            try:
+                subprocess.Popen(["wmctrl", "-a", "pvpn"], stderr=subprocess.DEVNULL)
+            except FileNotFoundError:
+                pass
+            return
+        if not os.path.exists(TUI_BIN):
+            notify("pvpn", f"{TUI_BIN} not found — install it first.")
+            return
+        cmd = build_cmd()
+        if not cmd:
+            notify("pvpn", "No terminal found.")
+            return
+        try:
+            proc = subprocess.Popen(cmd, stderr=subprocess.DEVNULL)
+            dbg(f"spawned PID {proc.pid}")
+            with open(TUI_ACTIVE_LOCK, "w") as f:
+                f.write(str(proc.pid))
+            def _watch():
+                proc.wait()
+                dbg(f"TUI PID {proc.pid} exited")
+                try: os.remove(TUI_ACTIVE_LOCK)
+                except Exception: pass
+            threading.Thread(target=_watch, daemon=True).start()
+        except Exception as e:
+            dbg(f"Launch failed: {e}")
+            notify("pvpn", f"Launch failed: {e}")
+
+def notify(title, msg):
+    try:
+        subprocess.Popen(["notify-send", "-i", "pvpn", title, msg],
+                         stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        pass
+
+# ─── Icon ─────────────────────────────────────────────────────────────────────
+# Simple shield+lock for the tray (readable at 16 px); the full app icon
+# is the fallback. Last fallback: the icon drawn below.
+ICON_PNGS = ("/usr/local/share/pvpn/pvpn-tray.png",
+             "/usr/local/share/pvpn/pvpn.png")
+
+def make_icon_file():
+    # Copied to a temp file because _quit() deletes icon_file on exit.
+    for icon_png in ICON_PNGS:
+        if not os.path.exists(icon_png):
+            continue
+        try:
+            tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+            tmp.close()
+            shutil.copyfile(icon_png, tmp.name)
+            return tmp.name
+        except Exception:
+            pass
+    try:
+        from PIL import Image, ImageDraw
+        size = 64
+        img  = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        draw.rounded_rectangle([2, 2, 62, 62], radius=14, fill="#00512e")
+        draw.rounded_rectangle([8, 8, 56, 56], radius=10, fill="#0d0d0d")
+        # simple shield/lock glyph
+        draw.polygon([(32, 12), (50, 20), (50, 34), (32, 52), (14, 34), (14, 20)], fill="#00ff87")
+        draw.rectangle([26, 28, 38, 40], fill="#0d0d0d")
+        tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+        img.save(tmp.name)
+        return tmp.name
+    except Exception:
+        return None
+
+# ─── KDE StatusNotifierItem ───────────────────────────────────────────────────
+def run_kde_tray():
+    import dbus, dbus.service, dbus.mainloop.glib
+    from gi.repository import GLib
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus      = dbus.SessionBus()
+    bus_name = dbus.service.BusName("org.kde.StatusNotifierItem-pvpn", bus)
+    icon_file = make_icon_file()
+
+    # The icon never changes after startup, but GetAll() (a DBus property
+    # fetch) can be called repeatedly by the panel host — hover, periodic
+    # refresh, etc. Re-decoding the PNG and looping over every pixel in
+    # Python on each of those calls was pure waste. Compute once, reuse.
+    _icon_pixmap = dbus.Array([], signature="(iiay)")
+    if icon_file:
+        try:
+            from PIL import Image
+            img = Image.open(icon_file).convert("RGBA")
+            iw, ih = img.size
+            # SNI wants ARGB; reorder the RGBA bytes in one pass
+            # (Image.getdata is deprecated and slow)
+            rgba = img.tobytes()
+            raw = bytearray(len(rgba))
+            raw[0::4] = rgba[3::4]
+            raw[1::4] = rgba[0::4]
+            raw[2::4] = rgba[1::4]
+            raw[3::4] = rgba[2::4]
+            _icon_pixmap = dbus.Array([dbus.Struct(
+                (dbus.Int32(iw), dbus.Int32(ih), dbus.Array(raw, signature="y")),
+                signature="iiay")], signature="(iiay)")
+        except Exception as e:
+            dbg(f"icon error: {e}")
+
+    _connected_cache = {"value": False, "time": 0.0}
+    CONNECTED_TTL = 1.0
+
+    def is_connected():
+        now = time.time()
+        if (now - _connected_cache["time"]) >= CONNECTED_TTL:
+            result = subprocess.run(
+                ["systemctl", "is-active", "--quiet", "pvpn-tunnel.service"]
+            )
+            # same rule as pvpn-tui: service up AND fresh tunnel marker,
+            # otherwise the tray says Connected while still connecting
+            try:
+                fresh = (now - os.stat(READY_MARKER).st_mtime) < 10
+            except OSError:
+                fresh = False
+            _connected_cache["value"] = (result.returncode == 0) and fresh
+            _connected_cache["time"] = now
+        return _connected_cache["value"]
+
+    class PvpnMenu(dbus.service.Object):
+        def __init__(self):
+            super().__init__(bus, "/MenuBar")
+            self._rev = 1
+
+        @dbus.service.method("com.canonical.dbusmenu",
+                             in_signature="iias", out_signature="u(ia{sv}av)")
+        def GetLayout(self, parentId, recursionDepth, propertyNames):
+            def item(id, props):
+                return dbus.Struct(
+                    (dbus.Int32(id),
+                     dbus.Dictionary(props, signature="sv"),
+                     dbus.Array([], signature="v")),
+                    signature="ia{sv}av")
+
+            status = "Connected" if is_connected() else "Disconnected"
+            root = dbus.Struct(
+                (dbus.Int32(0),
+                 dbus.Dictionary({"children-display": dbus.String("submenu")}, signature="sv"),
+                 dbus.Array([
+                     item(1, {"label": dbus.String(f"Open pvpn  ({status})"),
+                              "enabled": dbus.Boolean(True), "visible": dbus.Boolean(True)}),
+                     item(2, {"type": dbus.String("separator"),
+                              "enabled": dbus.Boolean(False), "visible": dbus.Boolean(True)}),
+                     item(3, {"label": dbus.String("Quit"),
+                              "enabled": dbus.Boolean(True), "visible": dbus.Boolean(True)}),
+                 ], signature="v")),
+                signature="ia{sv}av")
+            return dbus.UInt32(self._rev), root
+
+        @dbus.service.method("com.canonical.dbusmenu", in_signature="isvu")
+        def Event(self, id, eventId, data, timestamp):
+            if eventId in ("clicked", "activated"):
+                self._handle(int(id))
+
+        @dbus.service.method("com.canonical.dbusmenu", in_signature="a(isvu)")
+        def EventGroup(self, events):
+            for id, eventId, data, ts in events:
+                if eventId in ("clicked", "activated"):
+                    self._handle(int(id))
+
+        def _handle(self, id):
+            if id == 1:
+                threading.Thread(target=launch_tui, daemon=True).start()
+            elif id == 3:
+                _quit()
+
+        @dbus.service.method("com.canonical.dbusmenu", in_signature="i", out_signature="b")
+        def AboutToShow(self, id): return False
+
+        @dbus.service.method("com.canonical.dbusmenu", in_signature="ai", out_signature="ab")
+        def AboutToShowGroup(self, ids): return [False] * len(ids)
+
+        @dbus.service.signal("com.canonical.dbusmenu", signature="a(ia{sv})a(ias)")
+        def ItemsPropertiesUpdated(self, u, r): pass
+
+        @dbus.service.signal("com.canonical.dbusmenu", signature="ui")
+        def LayoutUpdated(self, rev, parent): pass
+
+    class PvpnSNI(dbus.service.Object):
+        def __init__(self):
+            super().__init__(bus, "/StatusNotifierItem")
+            self._menu = PvpnMenu()
+
+        @dbus.service.method("org.freedesktop.DBus.Properties",
+                             in_signature="ss", out_signature="v")
+        def Get(self, iface, prop):
+            return self.GetAll(iface)[prop]
+
+        @dbus.service.method("org.freedesktop.DBus.Properties",
+                             in_signature="s", out_signature="a{sv}")
+        def GetAll(self, iface):
+            status = "Connected" if is_connected() else "Disconnected"
+            return {
+                "Category":     dbus.String("ApplicationStatus"),
+                "Id":           dbus.String("pvpn"),
+                "Title":        dbus.String("pvpn"),
+                "Status":       dbus.String("Active"),
+                "IconName":     dbus.String("pvpn"),
+                "IconPixmap":   _icon_pixmap,
+                "ToolTipTitle": dbus.String(f"pvpn — {status} — click to open"),
+                "ItemIsMenu":   dbus.Boolean(False),
+                "Menu":         dbus.ObjectPath("/MenuBar"),
+            }
+
+        @dbus.service.method("org.kde.StatusNotifierItem", in_signature="ii")
+        def Activate(self, x, y):
+            dbg(f"Activate({x},{y})")
+            threading.Thread(target=toggle_tui, daemon=True).start()
+
+        @dbus.service.method("org.kde.StatusNotifierItem", in_signature="ii")
+        def SecondaryActivate(self, x, y):
+            threading.Thread(target=toggle_tui, daemon=True).start()
+
+        @dbus.service.method("org.kde.StatusNotifierItem", in_signature="ii")
+        def ContextMenu(self, x, y): pass
+
+        @dbus.service.signal("org.kde.StatusNotifierItem")
+        def NewIcon(self): pass
+
+        @dbus.service.signal("org.kde.StatusNotifierItem", signature="s")
+        def NewStatus(self, s): pass
+
+    sni = PvpnSNI()
+    try:
+        watcher = bus.get_object("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher")
+        watcher.RegisterStatusNotifierItem(
+            "org.kde.StatusNotifierItem-pvpn",
+            dbus_interface="org.kde.StatusNotifierWatcher")
+        dbg("Registered with StatusNotifierWatcher")
+    except Exception as e:
+        dbg(f"Registration failed: {e}")
+        return False
+
+    loop = GLib.MainLoop()
+
+    def _quit(sig=None, frame=None):
+        cleanup()
+        if icon_file:
+            try: os.remove(icon_file)
+            except Exception: pass
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, _quit)
+    signal.signal(signal.SIGINT,  _quit)
+
+    dbg("Tray running. Left-click to open, right-click for menu.")
+    loop.run()
+    return True
+
+# ─── pystray fallback ─────────────────────────────────────────────────────────
+def run_pystray_fallback():
+    try:
+        os.environ.setdefault("PYSTRAY_BACKEND", "gtk")
+        import pystray
+        from PIL import Image, ImageDraw
+    except ImportError:
+        print("pip install pystray pillow --break-system-packages")
+        sys.exit(1)
+
+    def make_icon():
+        for icon_png in ICON_PNGS:
+            try:
+                return Image.open(icon_png).convert("RGBA")
+            except Exception:
+                pass
+        size = 64
+        img  = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        draw.rounded_rectangle([2, 2, 62, 62], radius=14, fill="#00512e")
+        draw.rounded_rectangle([8, 8, 56, 56], radius=10, fill="#0d0d0d")
+        draw.polygon([(32, 12), (50, 20), (50, 34), (32, 52), (14, 34), (14, 20)], fill="#00ff87")
+        draw.rectangle([26, 28, 38, 40], fill="#0d0d0d")
+        return img
+
+    def on_open(icon, item):
+        threading.Thread(target=launch_tui, daemon=True).start()
+
+    def on_quit(icon, item):
+        icon.stop(); cleanup(); os._exit(0)
+
+    menu = pystray.Menu(
+        pystray.MenuItem("Open pvpn", on_open, default=True),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Quit", on_quit),
+    )
+    pystray.Icon("pvpn", make_icon(), "pvpn", menu).run()
+
+# ─── Lock helpers (flock: released by the kernel even if the tray crashes) ───
+_lock_fd = None
+
+def acquire_singleton_lock():
+    global _lock_fd
+    fd = open(LOCK_FILE, "a+")
+    try:
+        fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, OSError):
+        fd.close()
+        return False
+    fd.seek(0)
+    fd.truncate()
+    fd.write(str(os.getpid()))
+    fd.flush()
+    _lock_fd = fd
+    return True
+
+def cleanup():
+    for f in [TUI_ACTIVE_LOCK]:
+        try: os.remove(f)
+        except Exception: pass
+
+# ─── Entry point ──────────────────────────────────────────────────────────────
+if __name__ == "__main__":
+    try: open(LOG_FILE, "w").close()
+    except Exception: pass
+    dbg("pvpn tray starting")
+
+    if os.path.exists(TUI_ACTIVE_LOCK):
+        try:
+            with open(TUI_ACTIVE_LOCK) as f:
+                pid = int(f.read().strip())
+            os.kill(pid, 0)
+        except Exception:
+            dbg(f"Removing stale lock: {TUI_ACTIVE_LOCK}")
+            try: os.remove(TUI_ACTIVE_LOCK)
+            except Exception: pass
+
+    if not acquire_singleton_lock():
+        dbg("Tray daemon already running")
+        if tui_is_running():
+            dbg("TUI already open — focusing instead of opening a new one")
+            try:
+                subprocess.Popen(["wmctrl", "-a", "pvpn"], stderr=subprocess.DEVNULL)
+            except FileNotFoundError:
+                pass
+        else:
+            dbg("No TUI open — launching one")
+            cmd = build_cmd()
+            if cmd:
+                proc = subprocess.Popen(cmd, stderr=subprocess.DEVNULL)
+                try:
+                    with open(TUI_ACTIVE_LOCK, "w") as f:
+                        f.write(str(proc.pid))
+                except Exception:
+                    pass
+        sys.exit(0)
+
+    try:
+        import dbus, dbus.service
+        from gi.repository import GLib
+        success = run_kde_tray()
+        if not success:
+            dbg("KDE tray failed, using pystray fallback")
+            run_pystray_fallback()
+    except Exception as e:
+        dbg(f"KDE tray error: {e}")
+        import traceback
+        [dbg(l) for l in traceback.format_exc().splitlines()]
+        run_pystray_fallback()

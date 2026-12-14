@@ -1,0 +1,760 @@
+#!/usr/bin/env python3
+import curses
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+STATE_DIR = Path.home() / ".config" / "pvpn"
+CONFIG_DIR = STATE_DIR / "configs"
+LOG_FILE = STATE_DIR / "pvpn.log"
+BROWSER_PID_FILE = STATE_DIR / "browser.pid"
+CRED_FILE = STATE_DIR / "auth.txt"
+# Written by the root-owned pvpn-connect; lives in /run so root never
+# touches a path the user can swap for a symlink.
+READY_MARKER = Path("/run/pvpn/tunnel_up")
+SELECTED_CONFIG_FILE = STATE_DIR / "selected_config"
+# Optional .ovpn used when a WireGuard config can't connect (UDP blocked).
+FALLBACK_CONFIG_FILE = STATE_DIR / "fallback_config"
+
+SUDO = "/usr/bin/sudo"
+IP_BIN = "/usr/bin/ip"
+SYSTEMCTL_BIN = "/usr/bin/systemctl"
+JOURNALCTL_BIN = "/usr/bin/journalctl"
+SERVICE = "pvpn-tunnel.service"
+NETNS_NAME = "protected"
+LOCAL_USER = os.environ.get("USER", "")
+# WireGuard waits up to 15s for a handshake before pvpn-connect switches to
+# the OpenVPN fallback, so leave room for both.
+WAIT_SECONDS = 45
+APPS_FILE = STATE_DIR / "apps.txt"
+DEFAULT_APPS = "librewolf:librewolf:LibreWolf\ntelegram:Telegram:Telegram\n"
+
+STATE_DIR.mkdir(parents=True, exist_ok=True)
+CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+os.chmod(STATE_DIR, 0o700)
+os.chmod(CONFIG_DIR, 0o700)
+LOG_FILE.touch(exist_ok=True)
+os.chmod(LOG_FILE, 0o600)
+if not APPS_FILE.exists():
+    APPS_FILE.write_text(DEFAULT_APPS)
+    os.chmod(APPS_FILE, 0o600)
+
+
+def load_apps():
+    apps = []
+    try:
+        for line in APPS_FILE.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(":", 2)
+            if len(parts) == 3:
+                key, binary, label = parts
+                apps.append((key, binary, label))
+    except Exception:
+        pass
+    return apps
+
+
+def log(msg):
+    with open(LOG_FILE, "a") as f:
+        f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+
+
+_connected_cache = {"value": False, "time": 0.0}
+CONNECTED_TTL = 1.0
+
+
+def is_connected(force=False):
+    now = time.time()
+    if force or (now - _connected_cache["time"]) >= CONNECTED_TTL:
+        service_active = service_is_active()
+        # A systemd unit can report "active" mid-reconnect with no real
+        # tunnel up (e.g. --ping-restart triggering a retry). Trusting
+        # that alone for the connected status is how "shows CONNECTED but
+        # traffic isn't actually tunneled" happens. Require the real
+        # interface too.
+        _connected_cache["value"] = service_active and tunnel_ready()
+        _connected_cache["time"] = now
+    return _connected_cache["value"]
+
+
+def service_is_active():
+    r = subprocess.run([SYSTEMCTL_BIN, "is-active", "--quiet", SERVICE])
+    return r.returncode == 0
+
+
+def protected_netns_id():
+    """Return the protected namespace's id, like "net:[4026533546]", or None.
+
+    /run/netns is root-only (mode 700) on newer iproute2, so stat() on it
+    fails for this unprivileged process. /proc/self/mountinfo is readable by
+    everyone and lists the nsfs mount with the namespace id as its root.
+    """
+    target = f"/run/netns/{NETNS_NAME}"
+    try:
+        with open("/proc/self/mountinfo") as f:
+            for line in f:
+                fields = line.split()
+                # fields[3] = root inside the fs, fields[4] = mount point
+                if len(fields) > 4 and fields[4] == target \
+                        and fields[3].startswith("net:["):
+                    return fields[3]
+    except OSError:
+        pass
+    return None
+
+
+def kill_launched_apps():
+    """SIGTERM every process of ours that lives inside the VPN netns.
+
+    browser.pid only holds the pid of the root-owned sudo wrapper, which an
+    unprivileged kill can't touch, so the apps themselves are found by
+    comparing each process's network namespace with the protected one.
+    """
+    BROWSER_PID_FILE.unlink(missing_ok=True)
+    ns_id = protected_netns_id()
+    if ns_id is None:
+        log("Reset: protected namespace not found, no apps to close")
+        return
+    uid = os.getuid()
+    for p in Path("/proc").iterdir():
+        if not p.name.isdigit():
+            continue
+        try:
+            if p.stat().st_uid != uid:
+                continue
+            if os.readlink(p / "ns" / "net") == ns_id:
+                os.kill(int(p.name), signal.SIGTERM)
+                log(f"Killed launched app pid {p.name}")
+        except OSError:
+            continue  # gone already, or not ours
+
+
+def tunnel_ready():
+    # The root-owned pvpn-connect script heartbeats this marker file every
+    # 2s while the tunnel is genuinely up, and removes it when the tunnel
+    # drops. Plain file check -- no subprocess, no sudo. Checking mtime
+    # freshness (not just existence) means a dead watcher loop shows up as
+    # "not ready" instead of trusting a possibly-stale file forever.
+    try:
+        age = time.time() - READY_MARKER.stat().st_mtime
+    except OSError:
+        return False
+    return age < 10
+
+
+def protocol_of(path):
+    return "WireGuard" if Path(path).suffix == ".conf" else "OpenVPN"
+
+
+def list_configs(suffixes=(".ovpn", ".conf")):
+    return sorted(f for f in CONFIG_DIR.iterdir() if f.suffix in suffixes)
+
+
+def current_config():
+    if SELECTED_CONFIG_FILE.exists():
+        name = Path(SELECTED_CONFIG_FILE.read_text().strip()).name
+        # protocol first so a narrow window cuts the file name, not this
+        return f"[{protocol_of(name)}] {name}"
+    return "none"
+
+
+def current_fallback():
+    if FALLBACK_CONFIG_FILE.exists():
+        return Path(FALLBACK_CONFIG_FILE.read_text().strip()).name
+    return "none"
+
+
+# ─── Colors ─────────────────────────────────────────────────────────────────
+
+def init_colors():
+    curses.start_color()
+    curses.use_default_colors()
+    curses.init_pair(1, curses.COLOR_WHITE, -1)                    # normal text
+    curses.init_pair(2, curses.COLOR_GREEN, -1)                    # connected / ok / accent
+    curses.init_pair(3, curses.COLOR_WHITE, curses.COLOR_GREEN)    # selected row
+    curses.init_pair(4, curses.COLOR_RED, -1)                      # disconnected / fail
+    curses.init_pair(5, curses.COLOR_CYAN, -1)                     # values / info
+    curses.init_pair(6, curses.COLOR_BLACK, -1)                    # muted (upgraded below)
+    curses.init_pair(7, curses.COLOR_YELLOW, -1)                   # warn
+    curses.init_pair(8, curses.COLOR_BLACK, curses.COLOR_GREEN)    # flash
+    try:
+        curses.init_pair(6, 240, -1)  # muted grey if 256-color available
+    except curses.error:
+        pass
+
+
+def safe_addstr(win, y, x, text, attr=0):
+    h, w = win.getmaxyx()
+    if y < 0 or y >= h or x < 0 or x >= w:
+        return
+    max_len = w - x - 1
+    if max_len <= 0:
+        return
+    try:
+        win.addstr(y, x, text[:max_len], attr)
+    except curses.error:
+        pass
+
+
+# ─── Scrollable text box (diagnostics / logs) ───────────────────────────────
+
+def run_sudo(stdscr, cmd):
+    """Run a command that may need a password. Always drop out of curses
+    first — if the sudoers NOPASSWD rule doesn't match for any reason, the
+    password prompt must land on a clean terminal, never on curses' own
+    screen buffer.
+
+    endwin() reverts several tty/curses settings (raw mode, ESC delay,
+    mouse tracking) that curses does NOT automatically restore afterward.
+    Without reasserting them here, keyboard/mouse handling silently
+    degrades after the first privileged call.
+    """
+    curses.endwin()
+    result = subprocess.run(cmd)
+    if result.returncode != 0:
+        print("\n[non-zero exit — press Enter to return to pvpn]")
+        try:
+            input()
+        except EOFError:
+            pass
+    curses.raw()
+    try:
+        curses.set_escdelay(25)
+    except Exception:
+        pass
+    stdscr.keypad(True)
+    curses.mousemask(curses.ALL_MOUSE_EVENTS)
+    curses.curs_set(0)
+    stdscr.timeout(1000)
+    stdscr.clear()
+    return result
+
+def text_box(stdscr, title, lines, accent=2):
+    h, w = stdscr.getmaxyx()
+    box_h = min(h - 2, max(10, len(lines) + 4))
+    box_w = min(w - 4, 100)
+    win = curses.newwin(box_h, box_w, max(0, (h - box_h) // 2), max(0, (w - box_w) // 2))
+    win.keypad(True)
+    offset = 0
+    visible = box_h - 3
+    while True:
+        win.erase()
+        win.border()
+        safe_addstr(win, 0, 2, f" {title} ", curses.color_pair(accent) | curses.A_BOLD)
+        for i, line in enumerate(lines[offset:offset + visible]):
+            safe_addstr(win, i + 1, 2, line, curses.color_pair(1))
+        hint = " ↑↓/jk scroll · q/Esc close "
+        safe_addstr(win, box_h - 1, max(0, box_w - len(hint) - 1), hint, curses.color_pair(6))
+        win.refresh()
+        ch = win.getch()
+        if ch in (ord('q'), 27):
+            return
+        elif ch in (curses.KEY_DOWN, ord('j')):
+            offset = min(max(0, len(lines) - visible), offset + 1)
+        elif ch in (curses.KEY_UP, ord('k')):
+            offset = max(0, offset - 1)
+        elif ch == curses.KEY_NPAGE:
+            offset = min(max(0, len(lines) - visible), offset + visible)
+        elif ch == curses.KEY_PPAGE:
+            offset = max(0, offset - visible)
+
+
+def choose_from_list(stdscr, title, items, accent=2):
+    if not items:
+        return None
+    h, w = stdscr.getmaxyx()
+    box_h = min(len(items) + 4, h - 4)
+    box_w = min(60, w - 4)
+    win = curses.newwin(box_h, box_w, h // 2 - box_h // 2, (w - box_w) // 2)
+    win.keypad(True)
+    sel = 0
+    visible = box_h - 4
+    offset = 0
+    while True:
+        win.erase()
+        win.border()
+        safe_addstr(win, 0, 2, f" {title} ", curses.color_pair(accent) | curses.A_BOLD)
+        for i, item in enumerate(items[offset:offset + visible]):
+            ri = i + offset
+            attr = curses.color_pair(3) | curses.A_BOLD if ri == sel else curses.color_pair(1)
+            prefix = " > " if ri == sel else "   "
+            safe_addstr(win, i + 2, 1, (prefix + item)[:box_w - 2], attr)
+        win.refresh()
+        ch = win.getch()
+        if ch in (10, 13):
+            return items[sel]
+        elif ch == 27:
+            return None
+        elif ch in (curses.KEY_UP, ord('k')):
+            sel = max(0, sel - 1)
+            if sel < offset:
+                offset = sel
+        elif ch in (curses.KEY_DOWN, ord('j')):
+            sel = min(len(items) - 1, sel + 1)
+            if sel >= offset + visible:
+                offset = sel - visible + 1
+        elif ch == curses.KEY_MOUSE:
+            try:
+                _, mx, my, _, bstate = curses.getmouse()
+                if bstate & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED):
+                    ry, rx = my - win.getbegyx()[0], mx - win.getbegyx()[1]
+                    if 2 <= ry < 2 + visible:
+                        idx = ry - 2 + offset
+                        if idx < len(items):
+                            return items[idx]
+            except curses.error:
+                pass
+
+
+def confirm(stdscr, message, accent=7):
+    h, w = stdscr.getmaxyx()
+    box_w = min(60, w - 4)
+    win = curses.newwin(5, box_w, h // 2 - 2, (w - box_w) // 2)
+    win.keypad(True)
+    win.border()
+    safe_addstr(win, 1, 2, message[:box_w - 4], curses.color_pair(accent) | curses.A_BOLD)
+    safe_addstr(win, 3, 2, "[y] Yes   [n/Esc] No", curses.color_pair(6))
+    win.refresh()
+    while True:
+        ch = win.getch()
+        if ch in (ord('y'), ord('Y')):
+            return True
+        if ch in (ord('n'), ord('N'), 27):
+            return False
+
+
+# ─── Actions ──────────────────────────────────────────────────────────────
+
+def action_select_config(stdscr):
+    files = list_configs()
+    if not files:
+        text_box(stdscr, "No configs", [f"No .ovpn or .conf files found in {CONFIG_DIR}", "Place your configs there and try again."], accent=4)
+        return "No configs found"
+    labels = {f"[{'WG' if f.suffix == '.conf' else 'OVPN'}] {f.name}": f for f in files}
+    chosen = choose_from_list(stdscr, "Select VPN config", list(labels))
+    if not chosen:
+        return None
+    path = labels[chosen]
+    chosen = path.name
+    SELECTED_CONFIG_FILE.write_text(str(path))
+    os.chmod(SELECTED_CONFIG_FILE, 0o600)
+    log(f"Config selected: {path}")
+    if is_connected():
+        if confirm(stdscr, "VPN connected. Restart tunnel with new config?"):
+            kill_launched_apps()
+            run_sudo(stdscr, [SUDO, SYSTEMCTL_BIN, "restart", SERVICE])
+            log("Tunnel restarted with new config")
+            _connect_state["pending"] = True
+            _connect_state["since"] = time.time()
+            return "Reconnecting…"
+    return f"Config: {chosen}"
+
+
+def action_select_fallback(stdscr):
+    none_label = "(no fallback)"
+    files = list_configs((".ovpn",))
+    chosen = choose_from_list(stdscr, "OpenVPN fallback for WireGuard", [none_label] + [f.name for f in files])
+    if not chosen:
+        return None
+    if chosen == none_label:
+        FALLBACK_CONFIG_FILE.unlink(missing_ok=True)
+        log("Fallback cleared")
+        return "Fallback: none"
+    path = next(f for f in files if f.name == chosen)
+    FALLBACK_CONFIG_FILE.write_text(str(path))
+    os.chmod(FALLBACK_CONFIG_FILE, 0o600)
+    log(f"Fallback selected: {path}")
+    return f"Fallback: {chosen}"
+
+
+def check_credentials(stdscr):
+    if not CRED_FILE.exists():
+        text_box(stdscr, "Missing credentials", [
+            f"No credentials file found.",
+            f"Create {CRED_FILE} with username on line 1, password on line 2.",
+            f"Then: chmod 600 {CRED_FILE}",
+        ], accent=4)
+        return False
+    perms = oct(CRED_FILE.stat().st_mode)[-3:]
+    if perms != "600":
+        text_box(stdscr, "Warning", [f"{CRED_FILE} perms are {perms}, expected 600.", f"Run: chmod 600 {CRED_FILE}"], accent=7)
+    return True
+
+
+_connect_state = {"pending": False, "since": 0.0}
+
+
+def action_toggle_vpn(stdscr):
+    # Use the service state, not is_connected(): while connecting or
+    # reconnecting the tunnel isn't "ready" yet, and pressing t then must
+    # stop it, not try to start it a second time.
+    if service_is_active():
+        log(f"Stopping {SERVICE}")
+        _connect_state["pending"] = False
+        kill_launched_apps()
+        run_sudo(stdscr, [SUDO, SYSTEMCTL_BIN, "stop", SERVICE])
+        subprocess.run(["xhost", f"-SI:localuser:{LOCAL_USER}"], capture_output=True)
+        log("Tunnel stopped")
+        is_connected(force=True)
+        return "VPN disconnected"
+
+    if not SELECTED_CONFIG_FILE.exists():
+        text_box(stdscr, "No config", ["No VPN config selected. Select one first."], accent=4)
+        return None
+    # Only OpenVPN logs in with auth.txt; WireGuard uses the key in its .conf.
+    selected = SELECTED_CONFIG_FILE.read_text().strip()
+    if (protocol_of(selected) == "OpenVPN" or FALLBACK_CONFIG_FILE.exists()) and not check_credentials(stdscr):
+        return None
+
+    log(f"Starting {SERVICE}")
+    r = run_sudo(stdscr, [SUDO, SYSTEMCTL_BIN, "start", SERVICE])
+    if r.returncode != 0:
+        return "systemctl failed to start service"
+
+    # Don't block the UI for up to 20s here — hand off to the main loop's
+    # once-a-second tick, which polls tunnel_ready() and keeps redrawing
+    # (live "Connecting… (Ns)" instead of a frozen screen).
+    _connect_state["pending"] = True
+    _connect_state["since"] = time.time()
+    return "Connecting…"
+
+
+def service_failed():
+    r = subprocess.run([SYSTEMCTL_BIN, "is-failed", "--quiet", SERVICE])
+    return r.returncode == 0
+
+
+def poll_pending_connect(set_status):
+    """Called once per main-loop tick. No-op unless a connect is in flight."""
+    if not _connect_state["pending"]:
+        return
+    elapsed = time.time() - _connect_state["since"]
+    ready = tunnel_ready()
+    log(f"poll tick: elapsed={elapsed:.1f}s tunnel_ready={ready}")
+    if ready:
+        _connect_state["pending"] = False
+        subprocess.run(["xhost", f"+SI:localuser:{LOCAL_USER}"], capture_output=True)
+        log("Tunnel confirmed up")
+        is_connected(force=True)
+        set_status("VPN connected")
+    elif service_failed():
+        # Don't burn the full 30s waiting on a service that already died
+        # (bad credentials, config error, etc.) — surface it immediately.
+        _connect_state["pending"] = False
+        log("Service failed during connect — see journalctl")
+        set_status("Connection failed — check Logs [v] for the reason")
+    elif elapsed >= WAIT_SECONDS:
+        _connect_state["pending"] = False
+        log(f"Tunnel not confirmed after {WAIT_SECONDS}s")
+        set_status("Tunnel not confirmed — check logs")
+    else:
+        set_status(f"Connecting… ({int(elapsed)}s)")
+
+
+def make_app_launcher(app_key, binary, label):
+    def _launch(stdscr):
+        if not is_connected(force=True):
+            text_box(stdscr, "Not connected", ["VPN not connected (verified fresh, not cached). Toggle it on first."], accent=4)
+            return None
+        display = os.environ.get("DISPLAY", ":0")
+        # Grant X access here, not only when the connect poll confirms the
+        # tunnel: if the tunnel comes up after the poll's timeout (or was
+        # started from the tray), that grant never runs and the app fails
+        # with "cannot open display".
+        subprocess.run(["xhost", f"+SI:localuser:{LOCAL_USER}"], capture_output=True)
+        log(f"Launching {label} ({binary}) via pvpn-launch-app")
+        cmd = [SUDO, "/usr/local/bin/pvpn-launch-app", app_key, display]
+        with open(LOG_FILE, "a") as logf:
+            proc = subprocess.Popen(cmd, stdout=logf, stderr=logf, start_new_session=True)
+        with open(BROWSER_PID_FILE, "a") as pf:
+            pf.write(f"{proc.pid}\n")
+        log(f"{label} launched, pid {proc.pid}")
+        return f"{label} launched"
+    return _launch
+
+
+def action_diagnostics(stdscr):
+    lines = [f"pvpn diagnostics - {time.strftime('%Y-%m-%d %H:%M:%S')}", ""]
+    required_bins = ["sudo", "ip", "xhost", "namespaced-openvpn", "openvpn", "wg", "systemctl"]
+    found = {b: (shutil.which(b) is not None) for b in required_bins}
+    for cmd, ok in found.items():
+        lines.append(f"[{'OK' if ok else 'FAIL'}]   {cmd}")
+    lines.append("")
+    unit_path = Path("/etc/systemd/system") / SERVICE
+    lines.append(f"[{'OK' if unit_path.exists() else 'FAIL'}]   {SERVICE} unit installed")
+    sys_conf = Path("/etc/pvpn/pvpn.conf")
+    lines.append(f"[{'OK' if sys_conf.exists() else 'FAIL'}]   {sys_conf} (created by install.sh)")
+    try:
+        age = time.time() - READY_MARKER.stat().st_mtime
+    except OSError:
+        age = None
+    if age is not None:
+        if age < 10:
+            lines.append(f"[OK]   tunnel_up marker fresh ({age:.1f}s old)")
+        else:
+            lines.append(f"[WARN] tunnel_up marker STALE ({age:.1f}s old) — watcher loop in pvpn-connect may have died")
+    else:
+        lines.append("[INFO] tunnel_up marker absent (tunnel not up, or never started)")
+    if is_connected():
+        lines.append(f"[INFO] {SERVICE} active")
+        lines.append(f"[{'OK' if tunnel_ready() else 'FAIL'}]   tunnel up in netns (tun / WireGuard handshake)")
+    else:
+        lines.append(f"[INFO] {SERVICE} inactive")
+    lines.append("")
+    perms = oct(STATE_DIR.stat().st_mode)[-3:]
+    lines.append(f"[{'OK' if perms == '700' else 'WARN'}]   {STATE_DIR} perms {perms}")
+    if CRED_FILE.exists():
+        cperms = oct(CRED_FILE.stat().st_mode)[-3:]
+        lines.append(f"[{'OK' if cperms == '600' else 'WARN'}]   auth.txt perms {cperms}")
+    else:
+        lines.append("[WARN] auth.txt missing (only needed for OpenVPN)")
+    n_ovpn = len(list_configs((".ovpn",)))
+    n_wg = len(list_configs((".conf",)))
+    lines.append(f"[INFO] {n_ovpn} .ovpn + {n_wg} WireGuard .conf file(s) in {CONFIG_DIR}")
+    lines.append("")
+    lines.append(f"Selected config: {current_config()}")
+    lines.append(f"OpenVPN fallback: {current_fallback()}")
+    apps = load_apps()
+    lines.append(f"Configured apps: {', '.join(l for _, _, l in apps) if apps else 'none'}")
+    lines.append("")
+    lines.append("systemctl status (short):")
+    r = subprocess.run([SYSTEMCTL_BIN, "status", SERVICE, "--no-pager", "-n", "5"], capture_output=True, text=True)
+    lines += (r.stdout + r.stderr).splitlines()
+    text_box(stdscr, "Diagnostics", lines)
+
+
+_logs_cache = {"time": 0.0, "lines": None}
+LOGS_TTL = 3.0
+
+
+def action_view_logs(stdscr):
+    now = time.time()
+    if _logs_cache["lines"] is None or (now - _logs_cache["time"]) >= LOGS_TTL:
+        lines = ["=== pvpn app log (last 40) ==="]
+        try:
+            with open(LOG_FILE) as f:
+                lines += [l.rstrip("\n") for l in f.readlines()[-40:]]
+        except Exception:
+            pass
+        lines.append("")
+        lines.append(f"=== systemd journal: {SERVICE} (last 40) ===")
+        r = subprocess.run([JOURNALCTL_BIN, "-u", SERVICE, "-n", "40", "--no-pager"], capture_output=True, text=True)
+        if r.returncode != 0:
+            # Deliberately not falling back to sudo here — every sudo call
+            # in this app has been a source of real bugs. The actual fix is
+            # joining the systemd-journal group once:
+            #   sudo usermod -aG systemd-journal $USER
+            # then log out/in. That makes this read unprivileged permanently.
+            lines.append("[journal unreadable without sudo]")
+            lines.append("Run once: sudo usermod -aG systemd-journal $USER")
+            lines.append("then log out and back in — no further sudo needed for logs.")
+        else:
+            lines += (r.stdout + r.stderr).splitlines()
+        _logs_cache["lines"] = lines
+        _logs_cache["time"] = now
+    text_box(stdscr, "Logs", _logs_cache["lines"])
+
+
+# ─── Main ─────────────────────────────────────────────────────────────────
+
+def action_reset(stdscr):
+    """Hard reset: kill launched apps, stop the tunnel, clear all local
+    state and in-memory caches. Recovers from any stuck/glitched state
+    without needing a full system reboot."""
+    log("Reset triggered by user")
+
+    kill_launched_apps()
+
+    # stopping the service also removes the root-owned READY_MARKER
+    # (ExecStopPost), which this unprivileged process can't delete itself
+    run_sudo(stdscr, [SUDO, SYSTEMCTL_BIN, "stop", SERVICE])
+    subprocess.run(["xhost", f"-SI:localuser:{LOCAL_USER}"], capture_output=True)
+
+    _connect_state["pending"] = False
+
+    _connected_cache["value"] = False
+    _connected_cache["time"] = 0.0
+    _menu_cache["mtime"] = None
+    _menu_cache["menu"] = None
+    _logs_cache["lines"] = None
+    _logs_cache["time"] = 0.0
+
+    log("Reset complete")
+    return "Reset complete — press t to reconnect"
+
+
+STATIC_MENU = [
+    ("t", "VPN", action_toggle_vpn),
+    ("c", "Config", action_select_config),
+    ("f", "Fallback", action_select_fallback),
+    ("g", "Diag", action_diagnostics),
+    ("v", "Logs", action_view_logs),
+    ("r", "Reset", action_reset),
+]
+
+
+def build_menu():
+    menu = list(STATIC_MENU)
+    apps = load_apps()
+    digit_keys = "123456789"
+    for i, (app_key, binary, label) in enumerate(apps):
+        if i >= len(digit_keys):
+            break
+        key = digit_keys[i]
+        menu.append((key, label, make_app_launcher(app_key, binary, label)))
+    return menu
+
+
+_menu_cache = {"mtime": None, "menu": None}
+
+
+def get_menu(force=False):
+    try:
+        mtime = APPS_FILE.stat().st_mtime
+    except OSError:
+        mtime = None
+    if force or mtime != _menu_cache["mtime"] or _menu_cache["menu"] is None:
+        _menu_cache["menu"] = build_menu()
+        _menu_cache["mtime"] = mtime
+    return _menu_cache["menu"]
+
+
+def main(stdscr):
+    curses.curs_set(0)
+    stdscr.keypad(True)
+    curses.raw()
+    try:
+        curses.set_escdelay(25)
+    except Exception:
+        os.environ.setdefault("ESCDELAY", "25")
+    init_colors()
+    curses.mousemask(curses.ALL_MOUSE_EVENTS)
+    curses.mouseinterval(0)
+    stdscr.timeout(1000)  # wake once a second even with no keypress, so
+                          # cached status and flash messages actually expire
+                          # instead of only updating on the next key press
+
+    selected = 0
+    status_msg = ""
+    status_time = 0.0
+
+    def set_status(msg):
+        nonlocal status_msg, status_time
+        status_msg = msg
+        status_time = time.time()
+
+    while True:
+        stdscr.erase()
+        h, w = stdscr.getmaxyx()
+        now = time.time()
+        poll_pending_connect(set_status)
+        menu = get_menu()
+        selected = min(selected, len(menu) - 1)
+
+        connected = is_connected()
+        status_attr = curses.color_pair(2) | curses.A_BOLD if connected else curses.color_pair(4) | curses.A_BOLD
+        status_text = "CONNECTED" if connected else "DISCONNECTED"
+
+        safe_addstr(stdscr, 0, 0, " " * (w - 1), curses.color_pair(3))
+        title = "  ⬡ pvpn  "
+        safe_addstr(stdscr, 0, 1, title, curses.color_pair(3) | curses.A_BOLD)
+        safe_addstr(stdscr, 0, len(title) + 2, status_text, curses.color_pair(8) if connected else curses.color_pair(4) | curses.A_BOLD | curses.A_REVERSE)
+
+        safe_addstr(stdscr, 1, 0, " " * (w - 1), 0)
+        safe_addstr(stdscr, 1, 1, current_config(), curses.color_pair(5))
+
+        safe_addstr(stdscr, 2, 0, "─" * (w - 1), curses.color_pair(6))
+
+        list_top = 3
+        for i, (key, label, _fn) in enumerate(menu):
+            y = list_top + i
+            is_sel = i == selected
+            display_label = label
+            if key == "t":
+                display_label = "Stop VPN" if connected else "Start VPN"
+            line = f" [{key}] {display_label}"
+            attr = curses.color_pair(3) | curses.A_BOLD if is_sel else curses.color_pair(1)
+            safe_addstr(stdscr, y, 0, " " * (w - 1), attr if is_sel else 0)
+            safe_addstr(stdscr, y, 1, line, attr)
+
+        sep_y = list_top + len(menu) + 1
+        safe_addstr(stdscr, sep_y, 0, "─" * (w - 1), curses.color_pair(6))
+
+        hint = "jk move·Enter·q quit"
+        safe_addstr(stdscr, h - 1, 0, hint[:w - 1], curses.color_pair(6))
+
+        if status_msg and (now - status_time) < 3.0:
+            safe_addstr(stdscr, h - 2, 1, status_msg[:w - 2], curses.color_pair(2) | curses.A_BOLD)
+
+        stdscr.refresh()
+        ch = stdscr.getch()
+
+        if ch == -1:
+            continue  # timeout tick, no key pressed — just redraw and recheck cached state
+
+        if ch == curses.KEY_MOUSE:
+            try:
+                _, mx, my, _, bstate = curses.getmouse()
+                if bstate & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED):
+                    idx = my - list_top
+                    if 0 <= idx < len(menu):
+                        selected = idx
+                        _key, _label, fn = menu[idx]
+                        result = fn(stdscr)
+                        if result:
+                            set_status(result)
+                    elif my == sep_y + 1:
+                        break
+            except curses.error:
+                pass
+            continue
+
+        if ch in (ord('q'), 27):
+            break
+        elif ch in (curses.KEY_UP, ord('k')):
+            selected = max(0, selected - 1)
+        elif ch in (curses.KEY_DOWN, ord('j')):
+            selected = min(len(menu) - 1, selected + 1)
+        elif ch in (10, 13):
+            _key, _label, fn = menu[selected]
+            result = fn(stdscr)
+            if result:
+                set_status(result)
+        else:
+            for i, (key, _label, fn) in enumerate(menu):
+                if ch == ord(key):
+                    selected = i
+                    result = fn(stdscr)
+                    if result:
+                        set_status(result)
+                    break
+
+
+def run():
+    if os.environ.get("TERM") in (None, "", "xterm", "xterm-color"):
+        os.environ["TERM"] = "xterm-256color"
+    try:
+        curses.wrapper(main)
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    import pwd
+    try:
+        real_uid = os.getuid()
+        eff_uid = os.geteuid()
+        real_name = pwd.getpwuid(real_uid).pw_name
+        eff_name = pwd.getpwuid(eff_uid).pw_name
+        log(f"startup: real_uid={real_uid}({real_name}) eff_uid={eff_uid}({eff_name}) "
+            f"USER={os.environ.get('USER')!r} SUDO_USER={os.environ.get('SUDO_USER')!r} "
+            f"SUDO_UID={os.environ.get('SUDO_UID')!r} PATH={os.environ.get('PATH')!r}")
+    except Exception as e:
+        log(f"startup: uid diagnostic failed: {e}")
+    run()

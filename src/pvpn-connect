@@ -1,0 +1,358 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# shellcheck source=pvpn-common.sh
+. /usr/local/lib/pvpn/common.sh
+load_pvpn_conf
+
+STATE_DIR="${TARGET_HOME}/.config/pvpn"
+CONFIG_DIR="${STATE_DIR}/configs"
+CONFIG_POINTER="${STATE_DIR}/selected_config"
+FALLBACK_POINTER="${STATE_DIR}/fallback_config"
+CRED_FILE="${STATE_DIR}/auth.txt"
+NETNS_NAME="protected"
+WG_IF="pvpn-wg"
+# A fresh WireGuard config gets this long to complete its first handshake
+# before pvpn switches to the OpenVPN fallback (UDP may be blocked).
+WG_CONNECT_TIMEOUT=15
+# WireGuard re-handshakes every 2 min while traffic flows (keepalive below
+# makes sure it does); older than this means the peer is gone.
+WG_HANDSHAKE_MAX_AGE=180
+
+# Root-owned runtime dir. Everything root writes or hands to openvpn/wg lives
+# here, never in the user-writable STATE_DIR (a symlink planted there would
+# make root chown/overwrite any file on the system).
+RUN_DIR="/run/pvpn"
+READY_MARKER="${RUN_DIR}/tunnel_up"
+SAFE_CONFIG="${RUN_DIR}/config.ovpn"
+SAFE_CRED="${RUN_DIR}/auth.txt"
+SAFE_WG="${RUN_DIR}/wg.conf"
+NETNS_ETC="/etc/netns/${NETNS_NAME}"
+
+log() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') [pvpn-connect] $*"
+}
+
+# Read a user file with the USER's permissions, not root's. A symlink to
+# /etc/shadow (or any root-only file) then fails instead of being leaked.
+read_as_user() {
+    runuser -u "$TARGET_USER" -- cat -- "$1"
+}
+
+netns_exists() {
+    ip netns list 2>/dev/null | grep -qE "^${NETNS_NAME}( |$)"
+}
+
+remove_netns() {
+    if netns_exists; then
+        ip netns del "$NETNS_NAME" 2>/dev/null || true
+    fi
+}
+
+# DNS leak guard. The host's nsswitch "resolve" module asks systemd-resolved
+# over a unix socket, and unix sockets ignore network namespaces, so apps in
+# the namespace would resolve names over the real connection. `ip netns exec`
+# bind-mounts this copy over /etc/nsswitch.conf, so lookups use only the
+# namespace's resolv.conf (through the tunnel).
+write_netns_nsswitch() {
+    install -d -m 755 -o root -g root "$NETNS_ETC"
+    # Subshell so the umask doesn't leak to the secret files written later.
+    (
+        umask 022
+        sed -E 's/^hosts:.*/hosts: files myhostname dns/' /etc/nsswitch.conf \
+            > "${NETNS_ETC}/nsswitch.conf"
+    )
+}
+
+# Print the real path of the config a pointer file names. Only .ovpn/.conf
+# files that really sit inside CONFIG_DIR are allowed.
+resolve_config() {
+    local pointer="$1" chosen real
+    chosen="$(read_as_user "$pointer" | head -n1)"
+    real="$(realpath -e -- "$chosen" 2>/dev/null || true)"
+    case "$real" in
+        "${CONFIG_DIR}"/*.ovpn|"${CONFIG_DIR}"/*.conf) printf '%s\n' "$real" ;;
+        *)
+            log "Config is not a .ovpn/.conf inside ${CONFIG_DIR}: $chosen"
+            return 1 ;;
+    esac
+}
+
+# ─── OpenVPN ────────────────────────────────────────────────────────────────
+
+# openvpn runs as root, and directives like "up", "plugin", "log" or
+# "config" make it run programs or write files as root. Allow the normal
+# client directives only; "up"/"down" only for the stock resolv-conf hook
+# that the ProtonVPN configs ship with.
+check_ovpn() {
+    local file="$1" line trimmed directive value in_block=""
+    local RESOLV_HOOK="/etc/openvpn/update-resolv-conf"
+    local ALLOWED='^(client|dev|proto|remote|remote-random|resolv-retry|nobind|persist-key|persist-tun|cipher|data-ciphers|data-ciphers-fallback|auth|verb|mute|tun-mtu|tun-mtu-extra|mssfix|fragment|reneg-sec|remote-cert-tls|verify-x509-name|auth-user-pass|auth-nocache|pull|fast-io|setenv|ping|ping-restart|ping-exit|explicit-exit-notify|tls-client|key-direction|comp-lzo|compress|redirect-gateway|block-outside-dns|mute-replay-warnings|server-poll-timeout|connect-retry|connect-retry-max|script-security|up|down)$'
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        trimmed="${line#"${line%%[![:space:]]*}"}"
+        # inline cert/key blocks: <ca> ... </ca> etc.
+        if [ -n "$in_block" ]; then
+            [ "$trimmed" = "</${in_block}>" ] && in_block=""
+            continue
+        fi
+        case "$trimmed" in
+            ""|"#"*|";"*) continue ;;
+            "<ca>"|"<cert>"|"<key>"|"<tls-auth>"|"<tls-crypt>")
+                in_block="${trimmed:1:-1}"; continue ;;
+        esac
+        directive="${trimmed%%[[:space:]]*}"
+        value="${trimmed#"$directive"}"
+        value="${value#"${value%%[![:space:]]*}"}"
+        if ! [[ "$directive" =~ $ALLOWED ]]; then
+            log "Refusing config: directive '$directive' is not allowed"
+            return 1
+        fi
+        case "$directive" in
+            up|down)
+                if [ "$value" != "$RESOLV_HOOK" ]; then
+                    log "Refusing config: '$directive $value' (only $RESOLV_HOOK allowed)"
+                    return 1
+                fi ;;
+            auth-user-pass)
+                # the file is always given on the command line
+                if [ -n "$value" ]; then
+                    log "Refusing config: auth-user-pass must not name a file"
+                    return 1
+                fi ;;
+        esac
+    done < "$file"
+    if [ -n "$in_block" ]; then
+        log "Refusing config: unclosed <${in_block}> block"
+        return 1
+    fi
+}
+
+# Copy config and credentials into the root-only dir, then use only those
+# copies. The user can't swap the file after it has been checked.
+prepare_ovpn() {
+    local config="$1"
+    if [ ! -f "$CRED_FILE" ]; then
+        log "Credentials file missing: $CRED_FILE"
+        return 1
+    fi
+    umask 077
+    read_as_user "$config" > "$SAFE_CONFIG" || return 1
+    read_as_user "$CRED_FILE" > "$SAFE_CRED" || return 1
+    if ! check_ovpn "$SAFE_CONFIG"; then
+        rm -f "$SAFE_CONFIG" "$SAFE_CRED"
+        return 1
+    fi
+}
+
+ovpn_up() {
+    ip netns exec "$NETNS_NAME" sh -c "ip -o link show | grep -q tun" 2>/dev/null
+}
+
+# ─── WireGuard ──────────────────────────────────────────────────────────────
+
+WG_ADDRS=()
+WG_DNS=()
+WG_MTU=""
+
+# Turn a wg-quick style config into a plain `wg setconf` file in the
+# root-only dir. Only known keys pass: wg-quick's PreUp/PostUp/PreDown/
+# PostDown run shell commands as root, and Table/SaveConfig/FwMark change
+# host routing, so any of those refuses the whole config.
+prepare_wg() {
+    local config="$1" line trimmed key value section="" item
+    WG_ADDRS=(); WG_DNS=(); WG_MTU=""
+    umask 077
+    : > "$SAFE_WG"
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        line="${line%%#*}"
+        trimmed="${line#"${line%%[![:space:]]*}"}"
+        trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+        [ -z "$trimmed" ] && continue
+        case "$trimmed" in
+            "[Interface]"|"[Peer]")
+                section="$trimmed"
+                printf '%s\n' "$section" >> "$SAFE_WG"
+                continue ;;
+        esac
+        if [[ "$trimmed" != *=* ]] || [ -z "$section" ]; then
+            log "Refusing WireGuard config: bad line"
+            return 1
+        fi
+        key="${trimmed%%=*}"; key="${key%"${key##*[![:space:]]}"}"
+        value="${trimmed#*=}"; value="${value#"${value%%[![:space:]]*}"}"
+        case "$section:$key" in
+            "[Interface]:PrivateKey"|"[Interface]:ListenPort"|"[Peer]:PublicKey"|"[Peer]:PresharedKey"|"[Peer]:AllowedIPs"|"[Peer]:Endpoint"|"[Peer]:PersistentKeepalive")
+                printf '%s = %s\n' "$key" "$value" >> "$SAFE_WG" ;;
+            "[Interface]:Address")
+                IFS=',' read -ra items <<< "$value"
+                for item in "${items[@]}"; do
+                    item="${item//[[:space:]]/}"
+                    [[ "$item" =~ ^[0-9A-Fa-f.:]+/[0-9]{1,3}$ ]] \
+                        || { log "Refusing WireGuard config: bad Address"; return 1; }
+                    WG_ADDRS+=("$item")
+                done ;;
+            "[Interface]:DNS")
+                IFS=',' read -ra items <<< "$value"
+                for item in "${items[@]}"; do
+                    item="${item//[[:space:]]/}"
+                    # IPs only; wg-quick also allows search domains, not needed here
+                    [[ "$item" =~ ^[0-9A-Fa-f.:]+$ ]] \
+                        || { log "Refusing WireGuard config: DNS must be IP addresses"; return 1; }
+                    WG_DNS+=("$item")
+                done ;;
+            "[Interface]:MTU")
+                [[ "$value" =~ ^[0-9]{3,5}$ ]] \
+                    || { log "Refusing WireGuard config: bad MTU"; return 1; }
+                WG_MTU="$value" ;;
+            *)
+                log "Refusing WireGuard config: '$key' is not allowed"
+                return 1 ;;
+        esac
+    done < <(read_as_user "$config")
+    if [ "${#WG_ADDRS[@]}" -eq 0 ]; then
+        log "Refusing WireGuard config: no Address"
+        return 1
+    fi
+}
+
+# Official netns layout (wireguard.com/netns): the interface is created in
+# the root namespace, so its encrypted UDP socket uses the normal internet,
+# then moved into the protected namespace, where it is the only way out.
+# If the tunnel drops, apps in the namespace simply have no internet.
+start_wg() {
+    local addr dns has_v6=""
+    remove_netns
+    ip netns add "$NETNS_NAME"
+    ip -n "$NETNS_NAME" link set lo up
+    ip link del "$WG_IF" 2>/dev/null || true
+    ip link add "$WG_IF" type wireguard
+    ip link set "$WG_IF" netns "$NETNS_NAME"
+    if ! ip netns exec "$NETNS_NAME" wg setconf "$WG_IF" "$SAFE_WG"; then
+        rm -f "$SAFE_WG"
+        log "wg setconf failed (bad key or endpoint?)"
+        return 1
+    fi
+    rm -f "$SAFE_WG"   # private key now lives only in the kernel
+    for addr in "${WG_ADDRS[@]}"; do
+        ip -n "$NETNS_NAME" addr add "$addr" dev "$WG_IF"
+        [[ "$addr" == *:* ]] && has_v6=1
+    done
+    [ -n "$WG_MTU" ] && ip -n "$NETNS_NAME" link set "$WG_IF" mtu "$WG_MTU"
+    ip -n "$NETNS_NAME" link set "$WG_IF" up
+    ip -n "$NETNS_NAME" route add default dev "$WG_IF"
+    [ -n "$has_v6" ] && ip -n "$NETNS_NAME" -6 route add default dev "$WG_IF"
+    # Keepalive makes the first handshake start now and keeps the
+    # handshake time fresh, which is what the status check reads.
+    local peer
+    for peer in $(ip netns exec "$NETNS_NAME" wg show "$WG_IF" peers); do
+        ip netns exec "$NETNS_NAME" wg set "$WG_IF" peer "$peer" persistent-keepalive 25
+    done
+    # `ip netns exec` bind-mounts this over /etc/resolv.conf for the apps.
+    install -d -m 755 -o root -g root "$NETNS_ETC"
+    if [ "${#WG_DNS[@]}" -gt 0 ]; then
+        umask 022
+        for dns in "${WG_DNS[@]}"; do
+            printf 'nameserver %s\n' "$dns"
+        done > "${NETNS_ETC}/resolv.conf"
+    fi
+}
+
+wg_up() {
+    local now ts newest=0
+    now="$(date +%s)"
+    while read -r _ ts; do
+        [ "$ts" -gt "$newest" ] && newest="$ts"
+    done < <(ip netns exec "$NETNS_NAME" wg show "$WG_IF" latest-handshakes 2>/dev/null)
+    [ "$newest" -gt 0 ] && [ $((now - newest)) -lt "$WG_HANDSHAKE_MAX_AGE" ]
+}
+
+# ─── Status marker ──────────────────────────────────────────────────────────
+
+# Writes a plain marker file while the tunnel is genuinely up and removes it
+# when it drops. pvpn-tui and the tray only check that this file exists AND
+# is recently updated -- an ordinary unprivileged read, never sudo.
+#
+# The marker is touched every iteration (heartbeat), not just once on first
+# success. If this loop ever dies silently, the marker's mtime goes stale
+# and pvpn-tui can detect that instead of trusting an old file forever.
+#
+# The loop runs for the service's whole life (systemd kills it on stop): a
+# slow first handshake or a later reconnect must still bring the marker
+# back, instead of giving up after a fixed timeout.
+watch_tunnel() {
+    local check="$1"
+    umask 022
+    while true; do
+        if netns_exists && "$check"; then
+            touch "$READY_MARKER"
+        else
+            rm -f "$READY_MARKER"
+        fi
+        sleep 2
+    done
+}
+
+run_openvpn() {
+    local config="$1"
+    prepare_ovpn "$config" || exit 1
+    remove_netns
+    watch_tunnel ovpn_up &
+    disown
+    log "Starting OpenVPN tunnel with $config"
+    exec namespaced-openvpn \
+        --config "$SAFE_CONFIG" \
+        --auth-user-pass "$SAFE_CRED" \
+        --ping-restart 120 \
+        --disable-dco
+}
+
+# ─── Main ───────────────────────────────────────────────────────────────────
+
+install -d -m 755 -o root -g root "$RUN_DIR"
+rm -f "$READY_MARKER"
+write_netns_nsswitch
+
+if [ ! -f "$CONFIG_POINTER" ]; then
+    log "No config selected ($CONFIG_POINTER missing)"
+    exit 1
+fi
+VPN_CONFIG="$(resolve_config "$CONFIG_POINTER")" || exit 1
+
+case "$VPN_CONFIG" in
+    *.ovpn) run_openvpn "$VPN_CONFIG" ;;
+esac
+
+# WireGuard
+prepare_wg "$VPN_CONFIG" || { rm -f "$SAFE_WG"; exit 1; }
+log "Starting WireGuard tunnel with $VPN_CONFIG"
+# Called plainly so set -e stops on any failed step; ExecStopPost then
+# removes the half-built namespace.
+start_wg
+
+waited=0
+until wg_up; do
+    if [ "$waited" -ge "$WG_CONNECT_TIMEOUT" ]; then
+        log "No WireGuard handshake after ${WG_CONNECT_TIMEOUT}s (UDP blocked?)"
+        remove_netns
+        if [ -f "$FALLBACK_POINTER" ]; then
+            FALLBACK="$(resolve_config "$FALLBACK_POINTER")" || exit 1
+            case "$FALLBACK" in
+                *.ovpn)
+                    log "Switching to OpenVPN fallback"
+                    run_openvpn "$FALLBACK" ;;
+                *) log "Fallback must be a .ovpn config"; exit 1 ;;
+            esac
+        fi
+        log "No fallback set; choose one in pvpn-tui (f)"
+        exit 1
+    fi
+    sleep 1
+    waited=$((waited + 1))
+done
+
+log "WireGuard handshake OK"
+# The kernel runs the tunnel; this process only keeps the service alive and
+# the marker fresh. Stopping the service removes the namespace (ExecStopPost).
+watch_tunnel wg_up

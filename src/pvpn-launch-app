@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# shellcheck source=pvpn-common.sh
+. /usr/local/lib/pvpn/common.sh
+load_pvpn_conf
+
+NETNS_NAME="protected"
+APPS_FILE="${TARGET_HOME}/.config/pvpn/apps.txt"
+KEY="${1:?app key required}"
+DISPLAY_VAL="${2:-:0}"
+
+TARGET_UID="$(id -u "$TARGET_USER")"
+
+case "$KEY" in
+    *[!A-Za-z0-9_-]*|"") echo "invalid app key: $KEY" >&2; exit 1 ;;
+esac
+# DISPLAY comes from the caller: allow only ":N" or ":N.N"
+[[ "$DISPLAY_VAL" =~ ^:[0-9]{1,3}(\.[0-9]{1,2})?$ ]] || { echo "invalid display: $DISPLAY_VAL" >&2; exit 1; }
+
+# Read apps.txt with the user's permissions, not root's (a symlink to a
+# root-only file must not be readable through this script).
+BIN=""
+if [ -f "$APPS_FILE" ]; then
+    while IFS=: read -r k b _label; do
+        [ "$k" = "$KEY" ] && BIN="$b" && break
+    done < <(runuser -u "$TARGET_USER" -- cat -- "$APPS_FILE")
+fi
+
+if [ -z "$BIN" ]; then
+    echo "unknown app key: $KEY (check $APPS_FILE)" >&2
+    exit 1
+fi
+
+exec ip netns exec "$NETNS_NAME" sudo -u "$TARGET_USER" \
+    DISPLAY="$DISPLAY_VAL" \
+    XAUTHORITY="${TARGET_HOME}/.Xauthority" \
+    XDG_RUNTIME_DIR="/run/user/${TARGET_UID}" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${TARGET_UID}/bus" \
+    "$BIN"

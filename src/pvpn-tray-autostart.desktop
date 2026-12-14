@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=pvpn tray
+Comment=VPN toggle tray icon, click to open pvpn TUI
+Exec=/usr/local/bin/pvpn-tray
+Icon=pvpn
+Terminal=false
+X-GNOME-Autostart-enabled=true
+NoDisplay=true

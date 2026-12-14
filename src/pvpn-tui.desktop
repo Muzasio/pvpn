@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=pvpn
+Comment=Run chosen apps through a VPN-only network namespace
+Icon=pvpn
+Exec=/usr/local/bin/pvpn-tray
+Terminal=false
+Categories=Network;
+StartupWMClass=PvpnTUI
