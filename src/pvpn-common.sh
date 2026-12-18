@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# Shared by the root-run pvpn scripts. Loads the local setup that install.sh
+# Shared by the root-run pvpn scripts. Loads the local setup that Setup
 # writes on first run, so no user name or home path is ever in the source.
 PVPN_SYS_CONF="/etc/pvpn/pvpn.conf"
 
@@ -14,7 +14,7 @@ pvpn_die() {
 load_pvpn_conf() {
     local owner mode key value
     [ -f "$PVPN_SYS_CONF" ] && [ ! -L "$PVPN_SYS_CONF" ] \
-        || pvpn_die "$PVPN_SYS_CONF missing, run: sudo bash install.sh"
+        || pvpn_die "$PVPN_SYS_CONF missing, open Setup in the pvpn folder and press Install"
     owner="$(stat -c %u -- "$PVPN_SYS_CONF")"
     mode="$(stat -c %a -- "$PVPN_SYS_CONF")"
     if [ "$owner" != 0 ] || [ $((8#$mode & 8#022)) -ne 0 ]; then

@@ -489,7 +489,7 @@ def action_diagnostics(stdscr):
     unit_path = Path("/etc/systemd/system") / SERVICE
     lines.append(f"[{'OK' if unit_path.exists() else 'FAIL'}]   {SERVICE} unit installed")
     sys_conf = Path("/etc/pvpn/pvpn.conf")
-    lines.append(f"[{'OK' if sys_conf.exists() else 'FAIL'}]   {sys_conf} (created by install.sh)")
+    lines.append(f"[{'OK' if sys_conf.exists() else 'FAIL'}]   {sys_conf} (created by Setup)")
     try:
         age = time.time() - READY_MARKER.stat().st_mtime
     except OSError:

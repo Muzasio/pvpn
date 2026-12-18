@@ -2,6 +2,7 @@
 auth.txt
 *.ovpn
 *.conf
+!/setup.conf
 *.key
 selected_config
 fallback_config

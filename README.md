@@ -44,13 +44,36 @@ pvpn puts the VPN in a separate, closed-off network. Only the apps you start fro
 
 **2. Install**
 
+Easiest way: download the repo, double-click `Setup`, then press **Install**.
+
 ```bash
 git clone https://github.com/Muzasio/pvpn.git
 cd pvpn
-sudo bash install.sh
+./Setup
 ```
 
-The installer adds all needed packages and puts pvpn in your app menu. It asks if the tray icon should start at login.
+If KDE asks, choose **Execute**. Setup shows a window:
+
+| Setting | What it does |
+|---|---|
+| Install missing system packages | Only the missing ones (OpenVPN, WireGuard, Python parts...). Asks for your password |
+| Install pvpn system files | The VPN service, a sudo rule for only pvpn's commands, the programs in `/usr/local`, the app menu entry. Asks for your password |
+| Start the pvpn tray icon at login | Your choice, on or off |
+
+No window? Python Tk is missing (Arch: `tk`, Debian/Ubuntu: `python3-tk`). Or use terminal mode:
+
+```bash
+./Setup --cli
+```
+
+Packages by hand (if you skip that step):
+
+| Distro | Command |
+|---|---|
+| Arch | `sudo pacman -S openvpn wireguard-tools iproute2 xorg-xhost python python-dbus python-gobject python-pillow sudo xterm` |
+| Debian/Ubuntu | `sudo apt install openvpn wireguard-tools iproute2 x11-xserver-utils python3 python3-dbus python3-gi python3-pil sudo xterm` |
+| Fedora | `sudo dnf install openvpn wireguard-tools iproute xhost python3 python3-dbus python3-gobject python3-pillow sudo xterm` |
+| openSUSE | `sudo zypper install openvpn wireguard-tools iproute2 xhost python3 python3-dbus-python python3-gobject python3-Pillow sudo xterm` |
 
 **3. Get your VPN config files**
 
@@ -73,31 +96,42 @@ chmod 600 ~/.config/pvpn/auth.txt
 
 **5. Use it**
 
-1. Start `pvpn-tray` (or open **pvpn** from the app menu).
+1. Press **Open pvpn** in Setup, or open **pvpn** from the app menu.
 2. Click the tray icon.
 3. Press `c` and pick a config.
 4. Press `t` to connect.
 5. Press an app number (`1`, `2`, ...) to start that app through the VPN.
 
-**Installer options**
+**Setup terminal options**
 
 | Option | What it does |
 |---|---|
-| *(none)* | Install, or update if already installed |
+| `--dry-run` | Show the plan, change nothing |
+| `--cli` | Same steps in the terminal (asks before it starts) |
+| `--yes` | Don't ask |
 | `--autostart` / `--no-autostart` | Turn tray start at login on / off |
 | `--no-packages` | Don't install system packages |
-| `--user NAME` | Install for another user (default: you) |
-| `--yes` | Don't ask questions |
+| `--no-system` | Skip the pvpn system files |
 
-**Update:** run `git pull` in the pvpn folder, then `sudo bash install.sh` again.
+**Update:** run `git pull` in the pvpn folder, then open `Setup` and press **Install** again.
+
+If pvpn was running, restart it after an update:
+
+```bash
+sudo systemctl restart pvpn-tunnel.service
+```
+
+Then Quit the tray and open it again.
 
 **Remove pvpn**
 
+Open `Setup`, click **Uninstall…** (bottom left), then press **Uninstall**. Or in the terminal:
+
 ```bash
-sudo bash install.sh --uninstall
+./Setup --uninstall
 ```
 
-This keeps your `~/.config/pvpn` folder (configs and login). To delete that too, use `--purge` instead (it asks first).
+This keeps your `~/.config/pvpn` folder (configs and login). To delete that too, tick **App settings** in the window, or add `--remove-settings`. The pvpn folder itself always stays: delete it yourself if you want.
 
 ## Settings
 
@@ -148,8 +182,9 @@ chromium:chromium:Chromium
 
 | Problem | Fix |
 |---|---|
-| `/etc/pvpn/pvpn.conf missing` | Run `sudo bash install.sh` |
-| The menu asks for a sudo password | Run the installer again |
+| `/etc/pvpn/pvpn.conf missing` | Open `Setup` and press **Install** |
+| The menu asks for a sudo password | Open `Setup` and press **Install** again |
+| Double-clicking `Setup` does nothing | Run `python3 Setup` in the pvpn folder |
 | WireGuard never connects | Your network probably blocks it. Press `f` and pick an OpenVPN fallback |
 | `Refusing config: directive ...` | The config has an option pvpn doesn't allow. Delete that line or use another config |
 | Logs say `journal unreadable` | Run `sudo usermod -aG systemd-journal $USER`, then log out and back in |
@@ -158,9 +193,9 @@ chromium:chromium:Chromium
 
 ## Status
 
-- **Tested:** OpenVPN with ProtonVPN configs, starting apps through the VPN, tray icon, installer (install, re-run, uninstall) on a fresh clone.
-- **Not tested yet:** WireGuard live connection, OpenVPN fallback, DNS leak tests, Debian/Ubuntu, Fedora, openSUSE, GNOME and other desktops, other VPN providers.
+- **Tested:** OpenVPN with ProtonVPN configs, starting apps through the VPN, tray icon, Setup's pvpn system files step (install, re-run, uninstall) in a test folder on a fresh clone, Setup window and terminal mode.
+- **Not tested yet:** Setup on a real system (password window), WireGuard live connection, OpenVPN fallback, DNS leak tests, Debian/Ubuntu, Fedora, openSUSE, GNOME and other desktops, other VPN providers.
 
 ## License
 
-[MIT](LICENSE). The installer downloads `namespaced-openvpn`, a separate MIT-licensed project by Shivaram Lingamneni.
+[MIT](LICENSE). Setup downloads `namespaced-openvpn`, a separate MIT-licensed project by Shivaram Lingamneni.

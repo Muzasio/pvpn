@@ -1,0 +1,1568 @@
+#!/usr/bin/env python3
+"""Setup: build and set up the program in this folder, in one window.
+
+Double-click this file (or run ./Setup). It reads setup.conf next to it:
+plain KEY=value lines, read as data, never run as code.
+
+  ./Setup              open the window
+  ./Setup --cli        same steps in the terminal (asks before sudo)
+  ./Setup --dry-run    show the plan, change nothing
+  ./Setup --uninstall  remove what Setup added (asks first)
+  ./Setup --help       all options
+
+universal-setup: the same file in every repo; settings live in setup.conf.
+
+PVPN COPY: this file is the universal Setup PLUS a pvpn-only part (search
+"pvpn system part"). It installs pvpn's root files (systemd service, sudo
+rule, programs in /usr/local) in one password step. Don't overwrite it with
+add-to-repo.py: the pvpn part would be lost.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import pwd
+import queue
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.request
+from pathlib import Path
+
+SETUP_VERSION = "1.1"
+MARKER = "# managed by universal-setup"
+
+HERE = Path(__file__).resolve().parent
+CONF_NAME = "setup.conf"
+
+# ---------------------------------------------------------------- recipe
+
+KNOWN_KEYS = {
+    "NAME", "TITLE", "COMMENT", "GENERIC_NAME", "KIND",
+    "PKGS_PACMAN", "PKGS_APT", "PKGS_DNF", "PKGS_ZYPPER",
+    "BUILD", "BUILD_CHECK", "REQUIREMENTS", "NPM_BUILD",
+    "RUN", "MENU", "TERMINAL", "ICON", "CATEGORIES", "MIME", "EXEC_ARGS",
+    "MESSAGE", "BUILD_DIRS", "SETTINGS_DIRS",
+}
+OPTION_RE = re.compile(r"^OPTION_([A-Z0-9_]+)$")
+KINDS = {"script", "rust", "python", "node", "none"}
+# Build output folders Uninstall may delete, when setup.conf has no BUILD_DIRS.
+DEFAULT_BUILD_DIRS = {"rust": ["target"], "python": [".venv"], "node": ["node_modules"], "script": [], "none": []}
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+PKG_RE = re.compile(r"^[A-Za-z0-9@+][A-Za-z0-9@._+:-]*$")
+ARG_RE = re.compile(r"^[A-Za-z0-9._%=/:+,-]+$")
+MIME_RE = re.compile(r"^[A-Za-z0-9.+_/-]+(;[A-Za-z0-9.+_/-]+)*;?$")
+TEXT_RE = re.compile(r"^[^\x00-\x1f]*$")
+
+
+class RecipeError(Exception):
+    pass
+
+
+# Where app settings may live (Uninstall can delete them, only when ticked). ~ form -> (env var, default under home)
+XDG_BASES = {
+    "~/.config": ("XDG_CONFIG_HOME", ".config"),
+    "~/.cache": ("XDG_CACHE_HOME", ".cache"),
+    "~/.local/share": ("XDG_DATA_HOME", ".local/share"),
+    "~/.local/state": ("XDG_STATE_HOME", ".local/state"),
+}
+# Shared folders in those places: never an app's own settings.
+RESERVED_DIRS = {"applications", "icons", "mime", "fonts", "Trash", "keyrings", "systemd", "autostart",
+                 "universal-setup", "flatpak", "gnupg", "kwalletd", "dbus-1", "pulse", "pipewire",
+                 "fontconfig", "gtk-3.0", "gtk-4.0", "menus", "desktop-directories", "recently-used.xbel"}
+
+
+def xdg_base(prefix):
+    env, rel = XDG_BASES[prefix]
+    return Path(os.environ.get(env) or Path.home() / rel)
+
+
+def settings_dir(spec):
+    """'~/.config/app' -> (base folder, folder, '~/.config/app'), or RecipeError."""
+    for prefix in XDG_BASES:
+        if spec.startswith(prefix + "/"):
+            parts = spec[len(prefix) + 1:].rstrip("/").split("/")
+            if not all(NAME_RE.match(x) for x in parts) or parts[0] in RESERVED_DIRS:
+                break
+            base = xdg_base(prefix)
+            return base, base.joinpath(*parts), f"{prefix}/{'/'.join(parts)}"
+    raise RecipeError(f"SETTINGS_DIRS: {spec!r} must be ~/.config/<app>, ~/.cache/<app>, "
+                      "~/.local/share/<app> or ~/.local/state/<app>")
+
+
+def parse_conf(text):
+    """KEY=value lines -> dict. '#' starts a comment line. Values may be quoted."""
+    out = {}
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            raise RecipeError(f"line {n}: expected KEY=value")
+        key, val = line.split("=", 1)
+        key, val = key.strip(), val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+            val = val[1:-1]
+        if key not in KNOWN_KEYS and not OPTION_RE.match(key):
+            raise RecipeError(f"line {n}: unknown setting {key}")
+        out[key] = val
+    return out
+
+
+def inside(root, rel):
+    """A relative path that stays inside root, or RecipeError."""
+    if not rel or rel.startswith("/") or "\x00" in rel:
+        raise RecipeError(f"path must be relative to the folder: {rel!r}")
+    p = (root / rel).resolve()
+    if p != root and root not in p.parents:
+        raise RecipeError(f"path leaves the folder: {rel!r}")
+    return p
+
+
+def split_cmd(value, root, what):
+    """'tools/build.sh arg' -> (path inside root, [args]), all checked."""
+    parts = value.split()
+    if not parts:
+        raise RecipeError(f"{what} is empty")
+    for a in parts[1:]:
+        if not ARG_RE.match(a):
+            raise RecipeError(f"{what}: unsafe argument {a!r}")
+    return inside(root, parts[0]), parts[1:]
+
+
+def detect_kind(root):
+    if (root / "Cargo.toml").is_file():
+        return "rust"
+    if (root / "package.json").is_file():
+        return "node"
+    if (root / "requirements.txt").is_file() or (root / "pyproject.toml").is_file():
+        return "python"
+    return "none"
+
+
+def load_recipe(root):
+    conf = root / CONF_NAME
+    if not conf.is_file():
+        raise RecipeError(f"{CONF_NAME} not found next to Setup")
+    c = parse_conf(conf.read_text(encoding="utf-8"))
+    r = {}
+    r["name"] = c.get("NAME", root.name.lower())
+    if not NAME_RE.match(r["name"]):
+        raise RecipeError(f"bad NAME {r['name']!r}")
+    r["title"] = c.get("TITLE", root.name)
+    r["comment"] = c.get("COMMENT", "")
+    r["generic"] = c.get("GENERIC_NAME", "")
+    r["message"] = c.get("MESSAGE", "")
+    for k in ("title", "comment", "generic", "message"):
+        if not TEXT_RE.match(r[k]):
+            raise RecipeError(f"{k} has control characters")
+    r["kind"] = c.get("KIND") or ("script" if "BUILD" in c else detect_kind(root))
+    if r["kind"] not in KINDS:
+        raise RecipeError(f"KIND must be one of {sorted(KINDS)}")
+
+    r["pkgs"] = {}
+    for pm in ("PACMAN", "APT", "DNF", "ZYPPER"):
+        names = c.get(f"PKGS_{pm}", "").split()
+        for p in names:
+            if not PKG_RE.match(p):
+                raise RecipeError(f"bad package name {p!r}")
+        r["pkgs"][pm.lower()] = names
+
+    r["build"] = None
+    if r["kind"] == "script":
+        if "BUILD" not in c:
+            raise RecipeError("KIND=script needs BUILD=<script inside the folder>")
+        r["build"] = split_cmd(c["BUILD"], root, "BUILD")
+    r["requirements"] = inside(root, c.get("REQUIREMENTS", "requirements.txt"))
+    r["npm_build"] = c.get("NPM_BUILD", "")
+    if r["npm_build"] and not ARG_RE.match(r["npm_build"]):
+        raise RecipeError("bad NPM_BUILD")
+    r["check"] = inside(root, c["BUILD_CHECK"]) if c.get("BUILD_CHECK") else None
+
+    r["run"] = split_cmd(c["RUN"], root, "RUN") if c.get("RUN") else None
+    r["menu"] = c.get("MENU", "yes" if r["run"] else "no") == "yes"
+    if r["menu"] and not r["run"]:
+        raise RecipeError("MENU=yes needs RUN=<program inside the folder>")
+    r["terminal"] = c.get("TERMINAL", "no") == "yes"
+    icon = c.get("ICON", "application-x-executable")
+    r["icon"] = inside(root, icon) if "/" in icon else icon
+    if not ("/" in icon or NAME_RE.match(icon)):
+        raise RecipeError("bad ICON")
+    r["categories"] = c.get("CATEGORIES", "Utility;")
+    r["mime"] = c.get("MIME", "")
+    for k in ("categories", "mime"):
+        if r[k] and not MIME_RE.match(r[k]):
+            raise RecipeError(f"bad {k.upper()}")
+    r["exec_args"] = c.get("EXEC_ARGS", "").split()
+    for a in r["exec_args"]:
+        if a not in ("%f", "%F", "%u", "%U"):
+            raise RecipeError("EXEC_ARGS may only be %f %F %u %U")
+
+    # BUILD_DIRS=build .venv : folders the build makes; Uninstall may delete them
+    names = c["BUILD_DIRS"].split() if "BUILD_DIRS" in c else DEFAULT_BUILD_DIRS[r["kind"]]
+    r["build_dirs"] = []
+    for d in names:
+        bp = inside(root, d)
+        if bp == root or ".git" in bp.relative_to(root).parts:
+            raise RecipeError(f"BUILD_DIRS may not name {d!r}")
+        r["build_dirs"].append(bp)
+
+    # SETTINGS_DIRS=~/.config/app ~/.cache/app : the app's own settings; Uninstall deletes them only when ticked
+    if "SETTINGS_DIRS" in c:
+        specs = c["SETTINGS_DIRS"].split()
+    elif r["name"] in RESERVED_DIRS:
+        specs = []
+    else:
+        specs = [f"~/.config/{r['name']}", f"~/.cache/{r['name']}"]
+    r["settings_dirs"] = [settings_dir(x) for x in specs]
+
+    # OPTION_X=Label shown in the window|argument given to BUILD
+    r["options"] = []
+    for key, val in c.items():
+        m = OPTION_RE.match(key)
+        if not m:
+            continue
+        label, _, arg = val.partition("|")
+        if not arg or not ARG_RE.match(arg) or not TEXT_RE.match(label):
+            raise RecipeError(f"{key} must be 'Label|argument'")
+        r["options"].append((m.group(1).lower(), label.strip(), arg))
+    return r
+
+# ---------------------------------------------------------------- system
+
+def package_manager():
+    for pm, tool in (("pacman", "pacman"), ("apt", "apt-get"), ("dnf", "dnf"), ("zypper", "zypper")):
+        if shutil.which(tool):
+            return pm
+    return None
+
+
+def missing_packages(pm, pkgs):
+    if not pkgs:
+        return []
+    if pm == "pacman":
+        # pacman -T lists names not installed; re-check each, because it doesn't know package groups
+        out = subprocess.run(["pacman", "-T", *pkgs], capture_output=True, text=True).stdout.split()
+        miss = []
+        for p in out:
+            q = subprocess.run(["pacman", "-Qq", p], capture_output=True)
+            g = subprocess.run(["pacman", "-Qgq", p], capture_output=True)
+            if q.returncode != 0 and g.returncode != 0:
+                miss.append(p)
+        return miss
+    if pm == "apt":
+        miss = []
+        for p in pkgs:
+            r = subprocess.run(["dpkg-query", "-W", "-f=${Status}", p], capture_output=True, text=True)
+            if "install ok installed" not in r.stdout:
+                miss.append(p)
+        return miss
+    return [p for p in pkgs if subprocess.run(["rpm", "-q", p], capture_output=True).returncode != 0]
+
+
+def install_cmd(pm, pkgs, gui):
+    root_tool = "pkexec" if gui and shutil.which("pkexec") else "sudo"
+    base = {
+        "pacman": ["pacman", "-S", "--needed", "--noconfirm"],
+        "apt": ["apt-get", "install", "-y"],
+        "dnf": ["dnf", "install", "-y"],
+        "zypper": ["zypper", "--non-interactive", "install"],
+    }[pm]
+    return [root_tool, *base, *pkgs]
+
+
+def build_steps(r, root, chosen_opts):
+    """List of (label, argv) to run in root, after packages."""
+    k = r["kind"]
+    if k == "script":
+        path, args = r["build"]
+        argv = [str(path)] if os.access(path, os.X_OK) else ["bash", str(path)]
+        extra = [arg for key, _, arg in r["options"] if key in chosen_opts]
+        return [(f"Build ({path.relative_to(root)})", argv + args + extra)]
+    if k == "rust":
+        argv = ["cargo", "build", "--release"]
+        if (root / "Cargo.lock").is_file():
+            argv.append("--locked")
+        return [("Build (cargo)", argv)]
+    if k == "python":
+        venv_py = str(root / ".venv" / "bin" / "python")
+        steps = [("Make .venv", [sys.executable, "-m", "venv", str(root / ".venv")])]
+        if r["requirements"].is_file():
+            steps.append(("Install Python packages",
+                          [venv_py, "-m", "pip", "install", "-r", str(r["requirements"])]))
+        elif (root / "pyproject.toml").is_file():
+            steps.append(("Install the project", [venv_py, "-m", "pip", "install", "-e", str(root)]))
+        return steps
+    if k == "node":
+        lock = (root / "package-lock.json").is_file()
+        steps = [("Install npm packages", ["npm", "ci" if lock else "install"])]
+        if r["npm_build"]:
+            steps.append(("npm build", ["npm", "run", r["npm_build"]]))
+        return steps
+    return []
+
+
+def data_home():
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+
+
+def desktop_quote(s):
+    if re.search(r'[\s"`$\\]', s):
+        return '"' + re.sub(r'(["`$\\])', r"\\\1", s) + '"'
+    return s
+
+
+def desktop_text(r):
+    path, args = r["run"]
+    exec_line = " ".join(desktop_quote(x) for x in [str(path), *args, *r["exec_args"]])
+    icon = str(r["icon"]) if isinstance(r["icon"], Path) else r["icon"]
+    lines = [
+        f"{MARKER}: app={r['name']}",
+        "[Desktop Entry]",
+        "Type=Application",
+        f"Name={r['title']}",
+    ]
+    if r["generic"]:
+        lines.append(f"GenericName={r['generic']}")
+    if r["comment"]:
+        lines.append(f"Comment={r['comment']}")
+    lines += [f"Exec={exec_line}", f"Icon={icon}", f"Categories={r['categories']}",
+              f"Terminal={'true' if r['terminal'] else 'false'}"]
+    if r["mime"]:
+        lines.append(f"MimeType={r['mime']}")
+    return "\n".join(lines) + "\n"
+
+
+def menu_file(r):
+    return data_home() / "applications" / f"{r['name']}.desktop"
+
+
+def menu_state(r):
+    """'none', 'ours' or 'other' (made by something else: never overwrite by default)."""
+    f = menu_file(r)
+    if f.is_symlink():
+        return "other"
+    if not f.exists():
+        return "none"
+    try:
+        first = f.read_text(encoding="utf-8", errors="replace").splitlines()[:1]
+    except OSError:
+        return "other"
+    return "ours" if first and first[0].startswith(MARKER) else "other"
+
+
+def write_menu(r, replace_other):
+    f = menu_file(r)
+    st = menu_state(r)
+    if st == "other" and not replace_other:
+        return f"Menu entry left alone: {f.name} was made by something else (tick 'Replace' to take it over)."
+    if f.is_symlink():
+        f.unlink()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(desktop_text(r), encoding="utf-8")
+    tmp.chmod(0o644)
+    tmp.replace(f)
+    if shutil.which("update-desktop-database"):
+        subprocess.run(["update-desktop-database", str(f.parent)], capture_output=True)
+    return f"Menu entry written: {f}"
+
+
+def menu_moved(r):
+    """Setup's menu entry exists but is not what this folder would write (folder moved or copied):
+    the Exec path it has now, else None."""
+    if menu_state(r) != "ours":
+        return None
+    try:
+        text = menu_file(r).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if text == desktop_text(r):
+        return None
+    for line in text.splitlines():
+        if line.startswith("Exec="):
+            return line[5:]
+    return "(no Exec line)"
+
+
+def remove_menu(r):
+    if menu_state(r) == "ours":
+        f = menu_file(r)
+        f.unlink()
+        if shutil.which("update-desktop-database"):
+            subprocess.run(["update-desktop-database", str(f.parent)], capture_output=True)
+        return "Menu entry removed."
+    return "No menu entry from Setup to remove."
+
+# ---------------------------------------------------------------- uninstall
+
+def state_dir():
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "universal-setup"
+
+
+def read_record(name):
+    """Packages Setup installed for app `name`: {'pm': ..., 'packages': [...]}, or {}."""
+    try:
+        d = json.loads((state_dir() / f"{name}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not (isinstance(d, dict) and d.get("pm") in ("pacman", "apt", "dnf", "zypper")
+            and isinstance(d.get("packages"), list)
+            and all(isinstance(x, str) and PKG_RE.match(x) for x in d["packages"])):
+        return {}
+    return d
+
+
+def save_record(name, pm, pkgs):
+    f = state_dir() / f"{name}.json"
+    if not pkgs:
+        f.unlink(missing_ok=True)
+        return
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.parent.chmod(0o700)
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"pm": pm, "packages": sorted(set(pkgs))}, indent=1) + "\n", encoding="utf-8")
+    tmp.chmod(0o600)
+    tmp.replace(f)
+
+
+def add_record(name, pm, pkgs):
+    old = read_record(name)
+    keep = old["packages"] if old.get("pm") == pm else []
+    save_record(name, pm, keep + list(pkgs))
+
+
+def other_apps_packages(name):
+    """Packages that Setup of OTHER apps installed: never remove those."""
+    out = set()
+    d = state_dir()
+    if d.is_dir():
+        for f in d.glob("*.json"):
+            if f.stem != name and NAME_RE.match(f.stem):
+                out.update(read_record(f.stem).get("packages", []))
+    return out
+
+
+def needed_by(pm, pkg, removing):
+    """Installed packages (not in `removing`) that need pkg."""
+    env = dict(os.environ, LC_ALL="C")
+    if pm == "pacman":
+        out = subprocess.run(["pacman", "-Qi", pkg], capture_output=True, text=True, env=env).stdout
+        names, on = [], False
+        for line in out.splitlines():
+            if line.startswith("Required By"):
+                on = True
+                line = line.split(":", 1)[1]
+            elif on and not line.startswith(" "):
+                break
+            if on:
+                names += line.split()
+        names = [x for x in names if x != "None"]
+    elif pm == "apt":
+        out = subprocess.run(["apt-get", "-s", "remove", pkg], capture_output=True, text=True, env=env).stdout
+        names = [ln.split()[1] for ln in out.splitlines() if ln.startswith("Remv ")]
+    else:
+        r = subprocess.run(["rpm", "-q", "--whatrequires", pkg], capture_output=True, text=True, env=env)
+        names = r.stdout.split() if r.returncode == 0 else []
+    return sorted(set(names) - set(removing) - {pkg})
+
+
+def remove_cmd(pm, pkgs, gui):
+    root_tool = "pkexec" if gui and shutil.which("pkexec") else "sudo"
+    base = {
+        "pacman": ["pacman", "-Rs", "--noconfirm"],
+        "apt": ["apt-get", "remove", "-y"],
+        "dnf": ["dnf", "remove", "-y"],
+        "zypper": ["zypper", "--non-interactive", "remove"],
+    }[pm]
+    return [root_tool, *base, *pkgs]
+
+
+def tracked_by_git(root, d):
+    """True if git keeps files in d: then it is source, not build output."""
+    if not (root / ".git").exists() or not shutil.which("git"):
+        return False
+    r = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--", str(d.relative_to(root))],
+                       capture_output=True)
+    return bool(r.stdout)
+
+
+def folder_size(d):
+    total = 0
+    for top, _, files in os.walk(d):
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(top, f)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def human_size(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def uninstall_plan(r, root):
+    """What Uninstall can remove now. Only things that exist are listed."""
+    p = {"menu": menu_state(r) == "ours", "dirs": [], "kept_dirs": [], "pm": None, "pkgs": [], "kept_pkgs": [],
+         "settings": [], "pvpn": pvpn_installed(),
+         "autostart": autostart_file().exists() or autostart_file().is_symlink()}
+    for base, d, shown in r["settings_dirs"]:
+        if d.is_symlink():
+            p["kept_dirs"].append((shown + "/", "it is a link"))
+        elif d.is_dir():
+            p["settings"].append((base, d, shown, folder_size(d)))
+    for d in r["build_dirs"]:
+        rel = str(d.relative_to(root)) + "/"
+        if d.is_symlink():
+            p["kept_dirs"].append((rel, "it is a link"))
+        elif not d.is_dir():
+            continue
+        elif tracked_by_git(root, d):
+            p["kept_dirs"].append((rel, "git keeps files in it"))
+        else:
+            p["dirs"].append((d, folder_size(d)))
+    pm = package_manager()
+    rec = read_record(r["name"])
+    if pm and rec.get("pm") == pm:
+        p["pm"] = pm
+        there = [x for x in rec["packages"] if not missing_packages(pm, [x])]
+        shared = other_apps_packages(r["name"])
+        cand = [x for x in there if x not in shared]
+        p["kept_pkgs"] += [(x, "another app's Setup installed it too") for x in there if x in shared]
+        for x in cand:
+            users = needed_by(pm, x, cand)
+            if users:
+                p["kept_pkgs"].append((x, "needed by " + " ".join(users[:3]) + (" ..." if len(users) > 3 else "")))
+            else:
+                p["pkgs"].append(x)
+    return p
+
+
+def remove_build_dir(root, d):
+    """Delete one build folder, after checking again that it is safe."""
+    if d.is_symlink() or not d.is_dir():
+        return f"Skipped {d.name}/: not a folder."
+    real = d.resolve()
+    if real == root or root not in real.parents or ".git" in real.relative_to(root).parts:
+        return f"Skipped {d.name}/: outside the folder."
+    shutil.rmtree(real)
+    return f"Deleted {real.relative_to(root)}/"
+
+def remove_settings_dir(base, d, shown):
+    """Delete one settings folder, after checking again that it is safe."""
+    if d.is_symlink() or not d.is_dir():
+        return f"Skipped {shown}/: not a folder."
+    real, b = d.resolve(), base.resolve()
+    if real == b or b not in real.parents:
+        return f"Skipped {shown}/: outside {b.name}."
+    shutil.rmtree(real)
+    return f"Deleted {shown}/"
+
+# ---------------------------------------------------------------- pvpn system part (pvpn copy only)
+# pvpn needs root jobs the master Setup has no step for. Setup runs ITSELF once as
+# root (pkexec in the window, sudo in the terminal) with --pvpn-system install|uninstall.
+# Everything else (autostart, settings) stays as the normal user.
+
+PVPN_FILES = (  # (file in src/, where it goes, mode)
+    ("pvpn-common.sh", "usr/local/lib/pvpn/common.sh", 0o644),
+    ("pvpn-connect", "usr/local/bin/pvpn-connect", 0o755),
+    ("pvpn-launch-app", "usr/local/bin/pvpn-launch-app", 0o755),
+    ("pvpn-tray", "usr/local/bin/pvpn-tray", 0o755),
+    ("pvpn-tui", "usr/local/bin/pvpn-tui", 0o755),
+    ("pvpn-tunnel.service", "etc/systemd/system/pvpn-tunnel.service", 0o644),
+    ("pvpn.xpm", "usr/local/share/pvpn/pvpn.xpm", 0o644),
+    ("pvpn.png", "usr/local/share/pvpn/pvpn.png", 0o644),
+    ("pvpn-tray.png", "usr/local/share/pvpn/pvpn-tray.png", 0o644),
+    ("pvpn.png", "usr/share/icons/hicolor/256x256/apps/pvpn.png", 0o644),
+    ("pvpn.svg", "usr/share/icons/hicolor/scalable/apps/pvpn.svg", 0o644),
+    ("pvpn-tui.desktop", "usr/share/applications/pvpn-tui.desktop", 0o644),
+)
+PVPN_CONF = "etc/pvpn/pvpn.conf"
+PVPN_SUDOERS = "etc/sudoers.d/zzz-pvpn"
+PVPN_NOVPN = "usr/local/sbin/namespaced-openvpn"
+PVPN_NOVPN_MARK = "usr/local/lib/pvpn/namespaced-openvpn.installed"
+PVPN_REMOVE_DIRS = ("usr/local/lib/pvpn", "usr/local/share/pvpn", "etc/pvpn", "run/pvpn", "etc/netns/protected")
+PVPN_OLD_FILES = ("usr/share/icons/hicolor/128x128/apps/pvpn.png",)  # old icon place
+PVPN_TRAY = Path("/usr/local/bin/pvpn-tray")
+PVPN_AUTOSTART = "pvpn-tray-autostart.desktop"
+# namespaced-openvpn (MIT, github.com/slingamn/namespaced-openvpn) has no release
+# tags, so it is pinned to a commit and checked by hash.
+NOVPN_COMMIT = "a3fa42b2d8645272cbeb6856e26a7ea9547cb7d1"
+NOVPN_SHA256 = "0e4ee8079d096fe21909cddd535f6b6c4f90f65f9d2b0ae3f0e0905e3d778a36"
+NOVPN_URL = f"https://raw.githubusercontent.com/slingamn/namespaced-openvpn/{NOVPN_COMMIT}/namespaced-openvpn"
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+
+
+def pvpn_installed():
+    return PVPN_TRAY.exists() or Path("/" + PVPN_CONF).exists()
+
+
+def autostart_file():
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "autostart" / PVPN_AUTOSTART
+
+
+def set_autostart(on):
+    """Tray at login on/off. Runs as the user, so a planted link can't make root write anywhere."""
+    f = autostart_file()
+    if f.is_symlink() or (f.exists() and not on):
+        f.unlink()
+    if not on:
+        return "Autostart off."
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_suffix(".tmp")
+    tmp.write_bytes((HERE / "src" / PVPN_AUTOSTART).read_bytes())
+    tmp.chmod(0o644)
+    tmp.replace(f)
+    return "Autostart on: the tray starts at login."
+
+
+def pvpn_root_cmd(action, gui):
+    root_tool = "pkexec" if gui and shutil.which("pkexec") else "sudo"
+    return [root_tool, sys.executable, "-I", str(Path(__file__).resolve()), "--pvpn-system", action]
+
+
+def pvpn_user(dest):
+    """Who pvpn is for: the saved setup first, else the user who asked for the password."""
+    conf = dest / PVPN_CONF
+    name = ""
+    if conf.is_file():
+        for line in conf.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("user="):
+                name = line[5:].strip()
+                break
+    if not name:
+        uid = (os.environ.get("PKEXEC_UID") or os.environ.get("SUDO_UID")) if os.geteuid() == 0 else str(os.getuid())
+        try:
+            name = pwd.getpwuid(int(uid or "x")).pw_name
+        except (ValueError, KeyError):
+            name = ""
+    try:
+        ok = bool(USER_RE.match(name)) and name != "root" and pwd.getpwnam(name).pw_uid != 0
+    except KeyError:
+        ok = False
+    if not ok:
+        raise RuntimeError("can't tell which user pvpn is for: start Setup from your normal account")
+    return name
+
+
+def put_file(data, dest, mode, real_root):
+    """Write dest atomically: temp file in the same folder, root-owned, then rename."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=".pvpn-")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            if real_root:
+                os.fchown(fh.fileno(), 0, 0)
+            os.fchmod(fh.fileno(), mode)
+        os.replace(tmp, dest)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def pvpn_system(action):
+    """Root part: install or remove pvpn's system files. Prints what it does."""
+    real_root = os.geteuid() == 0
+    if real_root:
+        dest = Path("/")
+    elif os.environ.get("PVPN_DESTDIR"):            # test only: pkexec and sudo drop this variable
+        dest = Path(os.path.realpath(os.environ["PVPN_DESTDIR"]))
+        if dest == Path("/"):
+            print("PVPN_DESTDIR must not be /", file=sys.stderr)
+            return 1
+    else:
+        print("--pvpn-system needs root (Setup asks for the password itself).", file=sys.stderr)
+        return 1
+    os.umask(0o022)
+    systemd = real_root and Path("/run/systemd/system").is_dir()
+
+    def quiet(argv):
+        subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    if action == "uninstall":
+        if systemd:
+            quiet(["systemctl", "disable", "--now", "pvpn-tunnel.service"])
+            quiet(["ip", "netns", "del", "protected"])
+        files = [d for _, d, _ in PVPN_FILES] + [PVPN_SUDOERS, *PVPN_OLD_FILES]
+        if (dest / PVPN_NOVPN_MARK).exists():
+            files.append(PVPN_NOVPN)       # only if pvpn downloaded it
+        for rel in files:
+            (dest / rel).unlink(missing_ok=True)
+        for rel in PVPN_REMOVE_DIRS:
+            p = dest / rel
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p)
+        if systemd:
+            quiet(["systemctl", "daemon-reload"])
+            quiet(["gtk-update-icon-cache", "-q", "-f", "/usr/share/icons/hicolor"])
+        print("pvpn system files removed.")
+        return 0
+
+    try:
+        user = pvpn_user(dest)
+    except RuntimeError as e:
+        print(e, file=sys.stderr)
+        return 1
+    src = HERE / "src"
+    for name, _, _ in PVPN_FILES:
+        if not (src / name).is_file():
+            print(f"Missing src/{name}: download the repo again.", file=sys.stderr)
+            return 1
+
+    # namespaced-openvpn: download once (pinned commit, checked by hash)
+    novpn = dest / PVPN_NOVPN
+    if not novpn.exists() and not (real_root and shutil.which("namespaced-openvpn")):
+        print(f"Downloading namespaced-openvpn (pinned commit {NOVPN_COMMIT[:7]})")
+        try:
+            with urllib.request.urlopen(NOVPN_URL, timeout=30) as resp:
+                data = resp.read(1_000_000)
+        except OSError as e:
+            print(f"Download failed: {e}. Nothing was installed.", file=sys.stderr)
+            return 1
+        if hashlib.sha256(data).hexdigest() != NOVPN_SHA256:
+            print("namespaced-openvpn hash mismatch: not installing it. Nothing was installed.", file=sys.stderr)
+            return 1
+        put_file(data, novpn, 0o755, real_root)
+        put_file(b"", dest / PVPN_NOVPN_MARK, 0o644, real_root)
+
+    # first run: save who pvpn is for, so the source never needs a user name
+    conf = dest / PVPN_CONF
+    if not conf.exists():
+        put_file(f"# Written by pvpn Setup. Local only, never commit.\nuser={user}\n".encode(), conf, 0o644, real_root)
+        print(f"Created /{PVPN_CONF} (pvpn is for user {user})")
+
+    # sudo rule: only the commands pvpn-tui runs with sudo, nothing more
+    rule = (f"# Written by pvpn Setup. Local only, never commit.\n"
+            f"{user} ALL=(root) NOPASSWD: /usr/bin/systemctl start pvpn-tunnel.service\n"
+            f"{user} ALL=(root) NOPASSWD: /usr/bin/systemctl stop pvpn-tunnel.service\n"
+            f"{user} ALL=(root) NOPASSWD: /usr/bin/systemctl restart pvpn-tunnel.service\n"
+            f"{user} ALL=(root) NOPASSWD: /usr/local/bin/pvpn-launch-app *\n")
+    with tempfile.NamedTemporaryFile("w", prefix="pvpn-sudoers-", delete=False) as fh:
+        fh.write(rule)
+    try:
+        if subprocess.run(["visudo", "-cqf", fh.name]).returncode != 0:
+            print("The sudo rule failed the visudo check: not installing.", file=sys.stderr)
+            return 1
+    finally:
+        os.unlink(fh.name)
+    put_file(rule.encode(), dest / PVPN_SUDOERS, 0o440, real_root)
+
+    for name, rel, mode in PVPN_FILES:
+        put_file((src / name).read_bytes(), dest / rel, mode, real_root)
+    for rel in PVPN_OLD_FILES:
+        (dest / rel).unlink(missing_ok=True)
+    if systemd:
+        quiet(["gtk-update-icon-cache", "-q", "-f", "/usr/share/icons/hicolor"])
+        subprocess.run(["systemctl", "daemon-reload"])
+    print("pvpn system files installed (service, sudo rule, programs, icons, menu entry).")
+    for tool in ("openvpn", "wg", "ip", "xhost"):
+        if not shutil.which(tool):
+            print(f"Warning: '{tool}' not found: tick the system packages and press Install again.")
+    return 0
+
+# ---------------------------------------------------------------- runner
+
+ROOT_TOOLS = ("pkexec", "sudo")
+
+
+def root_fail_text(argv, rc, what):
+    """A clear line when the password step ends badly, or ''."""
+    if argv[0] == "pkexec" and rc in (126, 127):
+        return f"Password window closed or password wrong: nothing was {what}.\n"
+    if argv[0] == "sudo" and rc == 1:
+        return f"sudo failed (wrong password?) or the package tool failed: see above. If it was the password, nothing was {what}.\n"
+    return ""
+
+
+class Runner:
+    """Runs the steps; reports through log(text) and step(i, n, label)."""
+
+    def __init__(self, r, root, log, gui):
+        self.r, self.root, self.log, self.gui = r, root, log, gui
+        self.proc = None
+        self.stopped = False
+        self.as_root = False   # the running step is pkexec/sudo: it can't be stopped from here
+
+    def plan(self, opts):
+        pm = package_manager()
+        pkgs = self.r["pkgs"].get(pm, []) if pm else []
+        miss = missing_packages(pm, pkgs) if pkgs else []
+        steps = []
+        if opts["packages"] and miss:
+            steps.append((f"Install {len(miss)} system package{'s' if len(miss) > 1 else ''} (asks for your password)",
+                          install_cmd(pm, miss, self.gui)))
+        if opts["build"]:
+            steps += build_steps(self.r, self.root, opts["options"])
+        if opts.get("pvpn_system"):
+            steps.append(("Install pvpn system files (asks for your password)",
+                          pvpn_root_cmd("install", self.gui)))
+        return pm, pkgs, miss, steps
+
+    def run_cmd(self, argv):
+        self.log("$ " + " ".join(shlex.quote(a) for a in argv) + "\n")
+        self.as_root = argv[0] in ROOT_TOOLS
+        try:
+            self.proc = subprocess.Popen(argv, cwd=self.root, stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                         text=True, errors="replace")
+        except FileNotFoundError:
+            self.log(f"Not found: {argv[0]} (is it installed?)\n")
+            return 127
+        try:
+            for line in self.proc.stdout:
+                self.log(line)
+            return self.proc.wait()
+        finally:
+            self.as_root = False
+
+    def stop(self):
+        """Stop the running step. A root step (packages) can't be stopped: it finishes, then Setup stops."""
+        self.stopped = True
+        p = self.proc
+        if not p or p.poll() is not None:
+            return
+        if self.as_root:
+            self.log("\nThis step runs as root and can't be stopped. Setup stops when it ends.\n")
+            return
+        try:
+            p.terminate()
+        except (PermissionError, ProcessLookupError):
+            self.log("\nThis step can't be stopped. Setup stops when it ends.\n")
+
+    def go(self, opts, step=lambda i, n, label: None):
+        pm, pkgs, miss, steps = self.plan(opts)
+        if pkgs and not pm:
+            self.log("No known package manager (pacman, apt, dnf, zypper). Install the packages by hand.\n")
+        elif pkgs and not self.r["pkgs"].get(pm):
+            self.log(f"setup.conf has no package list for {pm}: install the needed packages by hand.\n")
+        n = len(steps) + (1 if opts["menu"] else 0)
+        for i, (label, argv) in enumerate(steps, 1):
+            if self.stopped:
+                return False
+            step(i, n, label)
+            self.log(f"\n== {label}\n")
+            rc = self.run_cmd(argv)
+            if i == 1 and opts["packages"] and miss:
+                # remember what Setup installed, so Uninstall can offer to remove it
+                got = [x for x in miss if not missing_packages(pm, [x])]
+                if got:
+                    add_record(self.r["name"], pm, got)
+            if self.stopped:
+                self.log("\nStopped. Nothing after this step was run.\n")
+                return False
+            if rc != 0:
+                self.log(f"\nFAILED: {label} (exit code {rc}). Nothing after it was run.\n"
+                         + root_fail_text(argv, rc, "installed"))
+                return False
+        if opts["build"] and self.r["check"] and not self.r["check"].exists():
+            self.log(f"\nFAILED: build finished but {self.r['check'].relative_to(self.root)} is missing.\n")
+            return False
+        if opts.get("autostart") in (True, False):
+            try:
+                self.log("\n== Tray at login\n" + set_autostart(opts["autostart"]) + "\n")
+            except OSError as e:
+                self.log(f"\nFAILED: tray at login: {e}\n")
+                return False
+        if opts["menu"]:
+            step(n, n, "Menu entry")
+            self.log("\n== Menu entry\n" + write_menu(self.r, opts["replace_menu"]) + "\n")
+        self.log("\nReady." + (f" {self.r['message']}" if self.r["message"] else "") + "\n")
+        return True
+
+    def uninstall(self, plan, menu, dirs, packages, step=lambda i, n, label: None, settings=False, pvpn=False):
+        """Remove the chosen parts of `plan`. dirs: the build folders (Paths) to delete."""
+        tasks = []
+        if pvpn:
+            if plan.get("autostart"):
+                tasks.append(("Turn off the tray at login", "autostart", None))
+            if plan["pvpn"]:
+                tasks.append(("Remove pvpn system files (asks for your password)", "pvpn", None))
+        if menu and plan["menu"]:
+            tasks.append(("Remove the menu entry", "menu", None))
+        for d, _ in plan["dirs"]:
+            if d in dirs:
+                tasks.append((f"Delete {d.relative_to(self.root)}/", "dir", d))
+        if settings:
+            for item in plan["settings"]:
+                tasks.append((f"Delete settings {item[2]}/", "settings", item))
+        if packages and plan["pkgs"]:
+            k = len(plan["pkgs"])
+            tasks.append((f"Remove {k} system package{'s' if k > 1 else ''} (asks for your password)", "pkgs", None))
+        for i, (label, kind, d) in enumerate(tasks, 1):
+            if self.stopped:
+                return False
+            step(i, len(tasks), label)
+            self.log(f"\n== {label}\n")
+            try:
+                if kind == "menu":
+                    self.log(remove_menu(self.r) + "\n")
+                elif kind == "dir":
+                    self.log(remove_build_dir(self.root, d) + "\n")
+                elif kind == "settings":
+                    self.log(remove_settings_dir(*d[:3]) + "\n")
+                elif kind == "autostart":
+                    self.log(set_autostart(False) + "\n")
+                elif kind == "pvpn":
+                    argv = pvpn_root_cmd("uninstall", self.gui)
+                    rc = self.run_cmd(argv)
+                    if rc != 0:
+                        self.log(f"\nFAILED: {label} (exit code {rc}).\n" + root_fail_text(argv, rc, "removed"))
+                        return False
+                else:
+                    pm = plan["pm"]
+                    argv = remove_cmd(pm, plan["pkgs"], self.gui)
+                    rc = self.run_cmd(argv)
+                    rec = read_record(self.r["name"]).get("packages", [])
+                    save_record(self.r["name"], pm, [x for x in rec if not missing_packages(pm, [x])])
+                    if rc != 0:
+                        self.log(f"\nFAILED: {label} (exit code {rc}).\n" + root_fail_text(argv, rc, "removed"))
+                        return False
+            except OSError as e:
+                self.log(f"\nFAILED: {label}: {e}\n")
+                return False
+            if self.stopped:
+                self.log("\nStopped. Nothing after this step was run.\n")
+                return False
+        kept = "The repo folder stays" if settings and plan["settings"] else "The repo folder and your app settings stay"
+        self.log(f"\nRemoved. {kept}: delete the folder yourself if you want.\n")
+        return True
+
+    def launch(self):
+        path, args = self.r["run"]
+        subprocess.Popen([str(path), *args], cwd=self.root, start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+# ---------------------------------------------------------------- terminal mode
+
+def cli(r, args):
+    def log(t):
+        sys.stdout.write(t)
+        sys.stdout.flush()
+    runner = Runner(r, HERE, log, gui=False)
+    opts = {"packages": not args.no_packages, "build": not args.no_build,
+            "menu": r["menu"] and not args.no_menu, "replace_menu": args.replace_menu,
+            "options": set(o.lower() for o in args.option),
+            "pvpn_system": not args.no_system, "autostart": args.autostart}
+    if args.uninstall:
+        return cli_uninstall(r, runner, args)
+    pm, pkgs, miss, steps = runner.plan(opts)
+    print(f"Setup {SETUP_VERSION} for {r['title']} in {HERE}")
+    print(f"Package manager: {pm or 'none found'}; packages listed: {len(pkgs)}, missing: {len(miss)}")
+    if miss:
+        print("  missing: " + " ".join(miss))
+    for label, argv in steps:
+        print(f"- {label}: {' '.join(shlex.quote(a) for a in argv)}")
+    if opts["autostart"] is not None:
+        print(f"- Tray at login: {'on' if opts['autostart'] else 'off'} ({autostart_file()})")
+    if opts["menu"]:
+        print(f"- Menu entry: {menu_file(r)} ({menu_state(r)})")
+    moved = menu_moved(r)
+    if moved:
+        print(f"  The menu entry starts another folder: {moved}"
+              + (" (rewritten now)" if opts["menu"] else " (run without --no-menu to fix it)"))
+    if args.dry_run:
+        return 0
+    if not args.yes and input("Go ahead? [y/N] ").strip().lower() != "y":
+        print("Stopped, nothing changed.")
+        return 1
+    return 0 if runner.go(opts) else 1
+
+def cli_uninstall(r, runner, args):
+    plan = uninstall_plan(r, HERE)
+    print(f"Uninstall {r['title']} (Setup {SETUP_VERSION}) in {HERE}")
+    todo = 0
+    if plan["autostart"]:
+        print(f"- Turn off the tray at login: {autostart_file()}")
+        todo += 1
+    if plan["pvpn"]:
+        print("- Remove pvpn system files (service, sudo rule, programs in /usr/local, /etc/pvpn): "
+              + " ".join(pvpn_root_cmd("uninstall", False)))
+        todo += 1
+    if plan["menu"]:
+        print(f"- Remove the menu entry: {menu_file(r)}")
+        todo += 1
+    for d, size in plan["dirs"]:
+        print(f"- Delete {d.relative_to(HERE)}/ ({human_size(size)})")
+        todo += 1
+    for rel, why in plan["kept_dirs"]:
+        print(f"  kept: {rel} ({why})")
+    if plan["pkgs"]:
+        if args.remove_packages:
+            print("- Remove system packages Setup installed: " + " ".join(plan["pkgs"]))
+            todo += 1
+        else:
+            print("  not removed: packages Setup installed: " + " ".join(plan["pkgs"])
+                  + " (add --remove-packages)")
+    for x, why in plan["kept_pkgs"]:
+        print(f"  kept: {x} ({why})")
+    for _, _, shown, size in plan["settings"]:
+        if args.remove_settings:
+            print(f"- Delete app settings {shown}/ ({human_size(size)})")
+            todo += 1
+        else:
+            print(f"  not removed: app settings {shown}/ ({human_size(size)}) (add --remove-settings)")
+    print("The repo folder stays." + ("" if args.remove_settings else " Your app settings stay."))
+    if not todo:
+        print("Nothing to remove.")
+        return 0
+    if args.dry_run:
+        return 0
+    if not args.yes and input("Remove these? [y/N] ").strip().lower() != "y":
+        print("Stopped, nothing changed.")
+        return 1
+    ok = runner.uninstall(plan, True, [d for d, _ in plan["dirs"]], args.remove_packages,
+                          settings=args.remove_settings, pvpn=True)
+    return 0 if ok else 1
+
+# ---------------------------------------------------------------- window
+
+# Dark theme: near-black, one red accent, mono type.
+THEME = {
+    "bg": "#080608", "line": "#333333", "text": "#e8e6e8", "dim": "#9a9a9a", "faint": "#555555",
+    "accent": "#e63946", "accent_dark": "#c92f3b", "log_bg": "#000000",
+}
+MONO_FONTS = ("JetBrains Mono", "DejaVu Sans Mono", "Liberation Mono")
+
+
+def apply_theme(win, style, families):
+    T = THEME
+    mono = next((f for f in MONO_FONTS if f in families), "TkFixedFont")
+    fonts = {"head": (mono, 16, "bold"), "body": (mono, 10), "small": (mono, 9), "bold": (mono, 10, "bold")}
+    win.configure(bg=T["bg"])
+    style.theme_use("clam")
+    style.configure(".", background=T["bg"], foreground=T["text"], font=fonts["body"], bordercolor=T["line"],
+                    lightcolor=T["bg"], darkcolor=T["bg"], troughcolor=T["bg"], focuscolor=T["accent"])
+    style.configure("Head.TLabel", font=fonts["head"])
+    style.configure("Desc.TLabel", foreground=T["dim"])
+    style.configure("Dim.TLabel", foreground=T["faint"], font=fonts["small"])
+    style.configure("TLabelframe", bordercolor=T["line"], relief="solid")
+    style.configure("TLabelframe.Label", foreground=T["dim"], font=fonts["small"])
+    style.configure("TCheckbutton", indicatorbackground=T["bg"], indicatorforeground=T["accent"],
+                    upperbordercolor=T["line"], lowerbordercolor=T["line"])
+    style.map("TCheckbutton", background=[("active", T["bg"])], indicatorbackground=[("active", T["bg"])],
+              foreground=[("disabled", T["faint"])])
+    style.configure("TButton", padding=(14, 6))
+    style.map("TButton", background=[("disabled", T["bg"]), ("active", T["line"])],
+              foreground=[("disabled", T["faint"])])
+    style.configure("Go.TButton", background=T["accent"], foreground="#ffffff", bordercolor=T["accent"],
+                    font=fonts["bold"])
+    style.map("Go.TButton", background=[("disabled", T["line"]), ("active", T["accent_dark"])])
+    style.configure("Horizontal.TProgressbar", background=T["accent"], bordercolor=T["line"], thickness=6)
+    style.configure("Vertical.TScrollbar", arrowcolor=T["dim"], bordercolor=T["bg"])
+    style.configure("Link.TLabel", foreground=T["faint"], font=fonts["small"])
+    style.configure("LinkHover.TLabel", foreground=T["dim"], font=(fonts["small"][0], 9, "underline"))
+    return fonts
+
+
+# The M mark: user's 'Glitched Crimson Pixel M' PNG, whole image scaled to 96x64 (no crop, no edits), base64, so Setup stays one file.
+MARK_PNG = (
+    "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"
+)
+
+
+def mark_image(parent):
+    """Load the M mark as a Tk image, or None if Tk can't read PNG data."""
+    import tkinter as tk
+    try:
+        return tk.PhotoImage(master=parent, data="".join(MARK_PNG))
+    except tk.TclError:
+        return None
+
+
+def draw_mark(parent):
+    """The 'M' mark in the header (empty if Tk can't read the PNG)."""
+    import tkinter as tk
+    lab = tk.Label(parent, bg=THEME["bg"], bd=0, highlightthickness=0)
+    img = mark_image(parent)
+    if img is not None:
+        lab.configure(image=img)
+        lab.image = img  # keep a reference, or Tk drops the picture
+    return lab
+
+
+def gui(r):
+    import tkinter as tk
+    from tkinter import ttk, messagebox
+
+    win = tk.Tk()
+    win.title(f"Set up {r['title']}")
+    win.minsize(640, 480)
+    icon = mark_image(win)
+    if icon is not None:
+        win.iconphoto(True, icon)
+        win._mark_icon = icon
+    style = ttk.Style(win)
+    from tkinter import font as tkfont
+    fonts = apply_theme(win, style, set(tkfont.families(win)))
+
+    msgs = queue.Queue()
+    runner = Runner(r, HERE, lambda t: msgs.put(("log", t)), gui=True)
+    pm = package_manager()
+    pkgs = r["pkgs"].get(pm, []) if pm else []
+    miss = missing_packages(pm, pkgs)
+
+    body = ttk.Frame(win, padding=16)
+    body.pack(fill="both", expand=True)
+    head = ttk.Frame(body)
+    head.pack(fill="x")
+    ttk.Label(head, text=r["title"], style="Head.TLabel").pack(side="left")
+    draw_mark(head).pack(side="right")
+    if r["comment"]:
+        ttk.Label(body, text=r["comment"], wraplength=600, style="Desc.TLabel").pack(anchor="w", pady=(4, 0))
+    home = str(Path.home())
+    shown = "~" + str(HERE)[len(home):] if str(HERE).startswith(home + "/") else str(HERE)
+    ttk.Label(body, text=shown, style="Dim.TLabel").pack(anchor="w", pady=(2, 12))
+
+    box = ttk.LabelFrame(body, text=" Settings ", padding=12)
+    box.pack(fill="x")
+    v_pk = tk.BooleanVar()
+    cb_pk = ttk.Checkbutton(box, variable=v_pk)
+    cb_pk.pack(anchor="w")
+
+    def show_packages(now_missing):
+        miss[:] = now_missing
+        if not pkgs:
+            text = "System packages: none needed" if pm else "System packages: no known package manager"
+        elif miss:
+            text = f"Install {len(miss)} missing system package{'s' if len(miss) > 1 else ''}: {' '.join(miss)}"
+        else:
+            text = f"System packages: all {len(pkgs)} are installed"
+        cb_pk.configure(text=text)
+        v_pk.set(bool(miss))
+        cb_pk.state(["!disabled"] if miss else ["disabled"])
+    show_packages(list(miss))
+    v_build = tk.BooleanVar(value=r["kind"] != "none")
+    cb_b = ttk.Checkbutton(box, text="Build it" if r["kind"] == "script" else f"Build it ({r['kind']})", variable=v_build)
+    if r["kind"] != "none":
+        cb_b.pack(anchor="w")
+    v_sys = tk.BooleanVar(value=True)
+    ttk.Checkbutton(box, text="Install pvpn system files: service, sudo rule, programs (asks for your password)",
+                    variable=v_sys).pack(anchor="w")
+    v_auto = tk.BooleanVar(value=autostart_file().exists())
+    ttk.Checkbutton(box, text="Start the pvpn tray icon at login", variable=v_auto).pack(anchor="w")
+    v_opts = {}
+    for key, label, _ in r["options"]:
+        v_opts[key] = tk.BooleanVar(value=False)
+        ttk.Checkbutton(box, text=label, variable=v_opts[key]).pack(anchor="w", padx=(20, 0))
+    v_menu = tk.BooleanVar(value=r["menu"])
+    v_rep = tk.BooleanVar(value=False)
+    if r["run"]:
+        ttk.Checkbutton(box, text="Add it to the app menu", variable=v_menu).pack(anchor="w")
+        if menu_state(r) == "other":
+            ttk.Checkbutton(box, text=f"Replace the menu entry {r['name']}.desktop made by something else",
+                            variable=v_rep).pack(anchor="w", padx=(20, 0))
+
+    moved = menu_moved(r) if r["run"] else None
+    if moved:
+        mrow = ttk.Frame(body)
+        mrow.pack(fill="x", pady=(8, 0))
+        mlab = ttk.Label(mrow, text=f"The app menu entry starts another folder (moved?):\n{moved}",
+                         style="Desc.TLabel", wraplength=470)
+        mlab.pack(side="left")
+
+        def fix_menu():
+            mlab.configure(text=write_menu(r, False))
+            b_fix.destroy()
+        b_fix = ttk.Button(mrow, text="Fix menu entry", command=fix_menu)
+        b_fix.pack(side="right")
+
+    status = ttk.Label(body, text="Nothing has changed yet. Check the settings, then press Install.")
+    status.pack(anchor="w", pady=(10, 4))
+    bar = ttk.Progressbar(body, mode="determinate")
+    bar.pack(fill="x")
+
+    logf = ttk.Frame(body)
+    logf.pack(fill="both", expand=True, pady=(8, 8))
+    txt = tk.Text(logf, height=12, wrap="none", font=fonts["small"], state="disabled",
+                  bg=THEME["log_bg"], fg=THEME["dim"], relief="flat", highlightthickness=1,
+                  highlightbackground=THEME["line"], padx=8, pady=6)
+    sb = ttk.Scrollbar(logf, command=txt.yview)
+    txt.configure(yscrollcommand=sb.set)
+    sb.pack(side="right", fill="y")
+    txt.pack(side="left", fill="both", expand=True)
+
+    btns = ttk.Frame(body)
+    btns.pack(fill="x")
+    b_close = ttk.Button(btns, text="Close", command=win.destroy)
+    b_close.pack(side="right")
+    b_run = ttk.Button(btns, text=f"Open {r['title']}", command=runner.launch)
+    if r["run"]:
+        b_run.pack(side="right", padx=6)
+        if not (r["check"] is None or r["check"].exists()):
+            b_run.state(["disabled"])
+    def open_pvpn():
+        subprocess.Popen([str(PVPN_TRAY)], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    b_pvpn = ttk.Button(btns, text="Open pvpn", command=open_pvpn)
+    if not r["run"]:
+        b_pvpn.pack(side="right", padx=6)
+        b_pvpn.state(["!disabled"] if PVPN_TRAY.exists() else ["disabled"])
+    b_go = ttk.Button(btns, text="Install", style="Go.TButton")
+    b_go.pack(side="left")
+    b_stop = ttk.Button(btns, text="Stop", command=runner.stop)
+    b_stop.state(["disabled"])
+    b_stop.pack(side="left", padx=6)
+    foot = ttk.Frame(body)
+    foot.pack(fill="x", pady=(10, 0))
+    link = ttk.Label(foot, text="Uninstall…", style="Link.TLabel", cursor="hand2")
+    link.pack(side="left")
+    busy = [False]
+    link.bind("<Enter>", lambda e: link.configure(style="LinkHover.TLabel"))
+    link.bind("<Leave>", lambda e: link.configure(style="Link.TLabel"))
+
+    def opts():
+        return {"packages": v_pk.get() and bool(miss), "build": v_build.get(),
+                "menu": v_menu.get() and bool(r["run"]), "replace_menu": v_rep.get(),
+                "options": {k for k, v in v_opts.items() if v.get()},
+                "pvpn_system": v_sys.get(), "autostart": v_auto.get()}
+
+    def run_job(job, kind):
+        """Run job(step) in a thread; the window stays usable for Stop."""
+        txt.configure(state="normal")
+        txt.delete("1.0", "end")
+        txt.configure(state="disabled")
+        bar.configure(value=0)
+        b_go.state(["disabled"])
+        b_close.state(["disabled"])
+        b_stop.state(["!disabled"])
+        busy[0] = True
+        runner.stopped = False
+
+        def work():
+            ok = job(lambda i, n, label: msgs.put(("step", (i, n, label))))
+            msgs.put(("end", (ok, kind, missing_packages(pm, pkgs))))
+        threading.Thread(target=work, daemon=True).start()
+
+    def start():
+        o = opts()
+        if o["packages"]:
+            if not messagebox.askyesno("System packages",
+                                       f"These will be installed with {pm} (you type your password):\n\n"
+                                       + " ".join(miss), parent=win):
+                return
+        run_job(lambda step: runner.go(o, step), "install")
+
+    b_go.configure(command=start)
+
+    def ask_uninstall(_event=None):
+        if busy[0]:
+            return
+        plan = uninstall_plan(r, HERE)
+        kept = [f"Kept: {a} ({why})" for a, why in plan["kept_dirs"] + plan["kept_pkgs"]]
+        if not (plan["menu"] or plan["dirs"] or plan["pkgs"] or plan["settings"] or plan["pvpn"]
+                or plan["autostart"]):
+            messagebox.showinfo("Uninstall", "\n\n".join(["Nothing from Setup to remove."] + kept[:1]
+                                                          + (["\n".join(kept[1:])] if kept[1:] else [])),
+                                parent=win)
+            return
+        d = tk.Toplevel(win)
+        d.title(f"Remove {r['title']}?")
+        d.configure(bg=THEME["bg"])
+        d.transient(win)
+        d.resizable(False, False)
+        f = ttk.Frame(d, padding=16)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text=f"Remove {r['title']}?", style="Head.TLabel").pack(anchor="w", pady=(0, 10))
+        v_pv = tk.BooleanVar(value=plan["pvpn"] or plan["autostart"])
+        if plan["pvpn"] or plan["autostart"]:
+            ttk.Checkbutton(f, text="pvpn: service, sudo rule, programs, tray at login (asks for your password)",
+                            variable=v_pv).pack(anchor="w")
+        v_m = tk.BooleanVar(value=plan["menu"])
+        if plan["menu"]:
+            ttk.Checkbutton(f, text="App menu entry", variable=v_m).pack(anchor="w")
+        v_dirs = []
+        for path, size in plan["dirs"]:
+            v = tk.BooleanVar(value=True)
+            v_dirs.append((path, v))
+            ttk.Checkbutton(f, text=f"Build folder: {path.relative_to(HERE)}/ ({human_size(size)})",
+                            variable=v).pack(anchor="w")
+        v_p = tk.BooleanVar(value=False)
+        if plan["pkgs"]:
+            ttk.Checkbutton(f, text="System packages Setup installed: " + " ".join(plan["pkgs"]),
+                            variable=v_p).pack(anchor="w")
+        v_s = tk.BooleanVar(value=False)
+        if plan["settings"]:
+            ttk.Checkbutton(f, text="App settings (your own settings are lost): "
+                            + ", ".join(f"{shown}/ ({human_size(size)})" for _, _, shown, size in plan["settings"]),
+                            variable=v_s).pack(anchor="w")
+        for line in kept:
+            ttk.Label(f, text=line, style="Dim.TLabel").pack(anchor="w", padx=(24, 0))
+        ttk.Label(f, text="The repo folder always stays.", style="Desc.TLabel").pack(
+            anchor="w", pady=(10, 12))
+        row = ttk.Frame(f)
+        row.pack(fill="x")
+
+        def go():
+            chosen = [path for path, v in v_dirs if v.get()]
+            m, pk = v_m.get(), v_p.get() and bool(plan["pkgs"])
+            st = v_s.get() and bool(plan["settings"])
+            pv = v_pv.get()
+            d.destroy()
+            if not (m or chosen or pk or st or pv):
+                return
+            run_job(lambda step: runner.uninstall(plan, m, chosen, pk, step, settings=st, pvpn=pv), "uninstall")
+
+        ttk.Button(row, text="Uninstall", style="Go.TButton", command=go).pack(side="right")
+        ttk.Button(row, text="Cancel", command=d.destroy).pack(side="right", padx=6)
+        d.bind("<Escape>", lambda e: d.destroy())
+        d.wait_visibility()
+        d.grab_set()
+
+    link.bind("<Button-1>", ask_uninstall)
+
+    def pump():
+        try:
+            while True:
+                kind, val = msgs.get_nowait()
+                if kind == "log":
+                    txt.configure(state="normal")
+                    txt.insert("end", val)
+                    txt.see("end")
+                    txt.configure(state="disabled")
+                elif kind == "step":
+                    i, n, label = val
+                    bar.configure(maximum=n, value=i - 1)
+                    status.configure(text=f"Step {i} of {n}: {label}")
+                elif kind == "end":
+                    ok, job, now_missing = val
+                    busy[0] = False
+                    b_go.state(["!disabled"])
+                    b_close.state(["!disabled"])
+                    b_stop.state(["disabled"])
+                    show_packages(now_missing)
+                    built = r["check"] is None or r["check"].exists()
+                    b_run.state(["!disabled"] if built else ["disabled"])
+                    b_pvpn.state(["!disabled"] if PVPN_TRAY.exists() else ["disabled"])
+                    if not ok:
+                        status.configure(text="Stopped or failed: see the log below.")
+                    elif job == "install":
+                        bar.configure(value=bar.cget("maximum"))
+                        status.configure(text=f"{r['title']} is ready.")
+                    else:
+                        bar.configure(value=bar.cget("maximum"))
+                        status.configure(text="Removed. Press Install to set it up again.")
+        except queue.Empty:
+            pass
+        win.after(100, pump)
+
+    pump()
+    win.mainloop()
+    return 0
+
+# ---------------------------------------------------------------- start
+
+def no_tk_help():
+    """tkinter is missing: say how to get it, in a dialog if possible."""
+    pkg = {"pacman": "tk", "apt": "python3-tk", "dnf": "python3-tkinter", "zypper": "python3-tk"}.get(
+        package_manager() or "", "tk (Python Tk support)")
+    text = f"Setup needs Python Tk. Install the package '{pkg}', then open Setup again.\nOr run: ./Setup --cli"
+    for tool, argv in (("kdialog", ["kdialog", "--error", text]), ("zenity", ["zenity", "--error", f"--text={text}"])):
+        if shutil.which(tool):
+            subprocess.run(argv)
+            return
+    print(text, file=sys.stderr)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="Setup", description="Build and set up the program in this folder.")
+    ap.add_argument("--cli", action="store_true", help="terminal mode, no window")
+    ap.add_argument("--dry-run", action="store_true", help="show the plan, change nothing")
+    ap.add_argument("--yes", action="store_true", help="terminal mode: don't ask")
+    ap.add_argument("--no-packages", action="store_true", help="skip system packages")
+    ap.add_argument("--no-build", action="store_true", help="skip the build")
+    ap.add_argument("--no-menu", action="store_true", help="no app menu entry")
+    ap.add_argument("--replace-menu", action="store_true", help="take over a menu entry made by something else")
+    ap.add_argument("--uninstall", action="store_true",
+                    help="remove the menu entry and build folders Setup made (asks first), then stop")
+    ap.add_argument("--remove-packages", action="store_true",
+                    help="with --uninstall: also remove system packages Setup installed")
+    ap.add_argument("--remove-settings", action="store_true",
+                    help="with --uninstall: also delete the app's settings folders (SETTINGS_DIRS)")
+    ap.add_argument("--option", action="append", default=[], metavar="NAME",
+                    help="turn on an OPTION_<NAME> from setup.conf (repeatable)")
+    ap.add_argument("--no-system", action="store_true", help="pvpn: skip the pvpn system files step")
+    ap.add_argument("--autostart", dest="autostart", action="store_const", const=True, default=None,
+                    help="pvpn: start the tray icon at login")
+    ap.add_argument("--no-autostart", dest="autostart", action="store_const", const=False,
+                    help="pvpn: don't start the tray icon at login")
+    ap.add_argument("--pvpn-system", choices=("install", "uninstall"), help=argparse.SUPPRESS)
+    ap.add_argument("--version", action="version", version=f"universal-setup {SETUP_VERSION}")
+    args = ap.parse_args(argv)
+
+    if args.pvpn_system:            # the root part (Setup started itself with pkexec/sudo)
+        return pvpn_system(args.pvpn_system)
+    if os.geteuid() == 0:
+        print("Don't run Setup as root: it asks for the password itself when needed.", file=sys.stderr)
+        return 1
+    try:
+        r = load_recipe(HERE)
+    except RecipeError as e:
+        print(f"setup.conf problem: {e}", file=sys.stderr)
+        return 2
+    if args.cli or args.dry_run or args.uninstall:
+        return cli(r, args)
+    try:
+        import tkinter  # noqa: F401
+    except ImportError:
+        no_tk_help()
+        return 1
+    return gui(r)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
